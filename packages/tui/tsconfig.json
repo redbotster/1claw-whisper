@@ -1,7 +1,30 @@
 {
   "extends": "../../tsconfig.base.json",
-  "compilerOptions": { "rootDir": "src", "outDir": "dist" },
-  "include": ["src"],
-  "exclude": ["src/**/*.test.ts"],
-  "references": [{ "path": "../core" }, { "path": "../sdk" }, { "path": "../transport-waku" }, { "path": "../transport-memory" }]
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": [
+    "src"
+  ],
+  "exclude": [
+    "src/**/*.test.ts"
+  ],
+  "references": [
+    {
+      "path": "../core"
+    },
+    {
+      "path": "../sdk"
+    },
+    {
+      "path": "../transport-waku"
+    },
+    {
+      "path": "../transport-memory"
+    },
+    {
+      "path": "../mcp"
+    }
+  ]
 }

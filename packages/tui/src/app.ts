@@ -21,6 +21,8 @@ const HELP = [
 export interface TuiOptions {
   stdin?: NodeJS.ReadStream;
   stdout?: NodeJS.WriteStream;
+  /** An MCP endpoint serving this same agent, so coding agents can attach. */
+  mcp?: { url: string; sessions: () => number; onChange: (fn: (sessions: number) => void) => void };
 }
 
 export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<void> {
@@ -63,7 +65,8 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<v
       pending = false;
       if (!alt) return;
       const t = agent.status().transports.map((x) => `${x.name}${x.connected ? "" : " (offline)"}`).join(",");
-      st.header.transport = t;
+      const n = o.mcp?.sessions() ?? 0;
+      st.header.transport = o.mcp ? `${t} · MCP ${n ? `${n} agent${n > 1 ? "s" : ""} attached` : "ready"}` : t;
       st.board = board;
       const frame = renderFrame(st, stdout.columns || 100, stdout.rows || 30);
       stdout.write(`\x1b[H${frame.join("\r\n")}`);
@@ -116,6 +119,8 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<v
       });
     }),
   ];
+
+  o.mcp?.onChange((n) => notice(n ? `a coding agent attached over MCP (${n} session${n > 1 ? "s" : ""}): its traffic shows up here` : "coding agent detached", "magenta"));
 
   // ---------------------------------------------------------------- commands
   const showCard = async () => {

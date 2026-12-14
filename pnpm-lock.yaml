@@ -119,6 +119,9 @@ importers:
       '@1claw/whisper-core':
         specifier: workspace:*
         version: link:../core
+      '@1claw/whisper-mcp':
+        specifier: workspace:*
+        version: link:../mcp
       '@1claw/whisper-sdk':
         specifier: workspace:*
         version: link:../sdk
