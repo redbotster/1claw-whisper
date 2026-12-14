@@ -1,0 +1,33 @@
+# A local nwaku node for development and the live integration test.
+# The JS light node connects over websocket (port 8000).
+# The nwaku image and its flags change over time; check them against the nwaku docs before relying on this file.
+services:
+  nwaku:
+    image: wakuorg/nwaku:latest
+    ports:
+      - "60000:60000"
+      - "8000:8000"
+      - "8645:8645"
+    command:
+      - --cluster-id=1
+      - --shard=0
+      - --shard=1
+      - --shard=2
+      - --shard=3
+      - --shard=4
+      - --shard=5
+      - --shard=6
+      - --shard=7
+      - --relay=true
+      - --lightpush=true
+      - --filter=true
+      - --store=true
+      - --store-message-retention-policy=time:86400
+      - --websocket-support=true
+      - --websocket-port=8000
+      - --tcp-port=60000
+      - --rest=true
+      - --rest-address=0.0.0.0
+      - --rest-port=8645
+      - --nat=extip:127.0.0.1
+      - --log-level=INFO

@@ -1,0 +1,24 @@
+{
+  "name": "1claw-whisper",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.28.2",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "pnpm -r --workspace-concurrency=1 run build",
+    "typecheck": "tsc -b packages/*/tsconfig.json",
+    "test": "vitest run",
+    "clean": "rm -rf packages/*/dist packages/*/tsconfig.tsbuildinfo",
+    "example:squad": "tsx examples/coding-squad.ts",
+    "example:waku": "tsx examples/waku-smoke.ts",
+    "chat": "tsx examples/chat.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}
