@@ -252,3 +252,28 @@ describe("FileStore", () => {
     }
   });
 });
+
+describe("receipts", () => {
+  it("re-sends a receipt when the sender retries (first receipt lost)", async () => {
+    const bus = new MemoryBus();
+    const a = await agent(bus, "a");
+    const b = await agent(bus, "b");
+    await a.addContact(b.cardString);
+    // Drop the first envelope addressed to a's inbox: that is b's first receipt.
+    let dropped = false;
+    const orig = bus.publish.bind(bus);
+    bus.publish = (topic, payload) => {
+      if (!dropped && topic === a.card.inbox) {
+        dropped = true;
+        return;
+      }
+      orig(topic, payload);
+    };
+    const t0 = Date.now();
+    const r = await a.sendText(b.id, "hello?", { waitForAck: true, ackTimeoutMs: 5000 });
+    expect(dropped).toBe(true);
+    expect(r.acked).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(2500); // recovered on the first retry (1 s), not the timeout
+    expect(await b.messages()).toHaveLength(1);
+  });
+});

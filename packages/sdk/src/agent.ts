@@ -419,14 +419,16 @@ export class WhisperAgent extends Emitter<AgentEvents> {
     const contact = await this.resolveContact(to);
     if (contact.trust === "blocked") throw new WhisperError("UNKNOWN_CONTACT", "contact is blocked");
     const m = await this.applyOutbound(this.build({ kind: "dm", id: contact.card.id }, type, body, opts));
-    const wire = sealDirect(this.identity, this._card, contact.card, m);
+    // Seal per attempt: a fresh ephemeral key per resend, so retries are not dropped as byte-identical
+    // duplicates, and an observer cannot link a retry to the original.
+    const seal = () => sealDirect(this.identity, this._card, contact.card, m);
     const topic = contact.card.inbox;
     if (!type.startsWith(CONTROL_PREFIX)) await this.storeMessage({ message: m, direction: "out", conversation: `dm:${contact.card.id}`, receivedAt: Date.now(), read: true, acked: false });
     if (opts.waitForAck) {
-      const acked = await this.publishUntilAcked(m.id, () => this.publish(topic, wire, { kind: "dm", message: m }), opts.ackTimeoutMs ?? 30_000);
+      const acked = await this.publishUntilAcked(m.id, () => this.publish(topic, seal(), { kind: "dm", message: m }), opts.ackTimeoutMs ?? 30_000);
       return { id: m.id, acked };
     }
-    await this.publish(topic, wire, { kind: "dm", message: m });
+    await this.publish(topic, seal(), { kind: "dm", message: m });
     return { id: m.id };
   }
 
@@ -636,8 +638,7 @@ export class WhisperAgent extends Emitter<AgentEvents> {
   /** Returns whether a receipt arrived (always true without confirm). */
   private async sendControlTo(card: ContactCard, type: string, body: unknown, confirm = false): Promise<boolean> {
     const m = this.build({ kind: "dm", id: card.id }, type, body, { ack: confirm });
-    const wire = sealDirect(this.identity, this._card, card, m);
-    const publish = () => this.publish(card.inbox, wire, { kind: "control", message: m });
+    const publish = () => this.publish(card.inbox, sealDirect(this.identity, this._card, card, m), { kind: "control", message: m });
     if (!confirm) {
       await publish();
       return true;
@@ -785,7 +786,13 @@ export class WhisperAgent extends Emitter<AgentEvents> {
     if (!opened) return { outcome: "not-for-us" }; // someone else's message in our shared bucket
     const { message: m, senderCard } = opened;
     const control = m.type.startsWith(CONTROL_PREFIX);
-    if (!(await this.acceptable(m))) return { outcome: "duplicate", id: m.id, control };
+    if (!(await this.acceptable(m))) {
+      // A resend means our receipt was probably lost: send it again, or the sender retries until it times out.
+      if (m.ack && m.type !== MessageTypes.Ack && this.opts.autoAck && (await this.getContact(m.from))?.trust !== "blocked") {
+        await this.sendControlTo(senderCard, MessageTypes.Ack, { ids: [m.id] } satisfies AckBody).catch((e) => this.log.warn("re-ack failed", e));
+      }
+      return { outcome: "duplicate", id: m.id, control };
+    }
 
     let contact = await this.getContact(m.from);
     if (contact?.trust === "blocked") return { outcome: "ignored", id: m.id, control };
