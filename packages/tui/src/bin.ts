@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { chmod, unlink, writeFile } from "node:fs/promises";
+import { chmod, readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomBytes, toB64u } from "@1claw/whisper-core";
 import { serveMcpHttp } from "@1claw/whisper-mcp";
@@ -23,8 +23,15 @@ let mcpFile: string | undefined;
 let closeMcp = async () => {};
 if (env.WHISPER_MCP !== "0") {
   const listeners: Array<(n: number) => void> = [];
-  const token = toB64u(randomBytes(24));
-  const h = await serveMcpHttp(agent, { token, port: Number(env.WHISPER_MCP_PORT ?? 0), onSessionChange: (n) => listeners.forEach((f) => f(n)) });
+  // Keep the same port and token across restarts, so attached agents can reconnect.
+  const endpointFile = join(profileDir(env), "mcp-endpoint.json");
+  const saved = await readFile(endpointFile, "utf8").then((t) => JSON.parse(t) as { port: number; token: string }).catch(() => undefined);
+  const token = saved?.token ?? toB64u(randomBytes(24));
+  const serve = (port: number) => serveMcpHttp(agent, { token, port, onSessionChange: (n) => listeners.forEach((f) => f(n)) });
+  const wanted = Number(env.WHISPER_MCP_PORT ?? saved?.port ?? 0);
+  const h = await serve(wanted).catch(() => serve(0)); // port taken: fall back to a free one
+  await writeFile(endpointFile, JSON.stringify({ port: h.port, token }), { mode: 0o600 });
+  await chmod(endpointFile, 0o600);
   mcpFile = join(profileDir(env), "mcp.json");
   const config = { mcpServers: { whisper: { type: "http", url: h.url, headers: { Authorization: `Bearer ${token}` } } } };
   await writeFile(mcpFile, JSON.stringify(config, null, 2), { mode: 0o600 });

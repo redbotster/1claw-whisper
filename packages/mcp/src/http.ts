@@ -69,7 +69,9 @@ export async function serveMcpHttp(agent: WhisperAgent, o: McpHttpOptions): Prom
       if (req.method === "POST") {
         const body = await readBody(req);
         if (existing) return await existing.handleRequest(req, res, body);
-        if (sid || !isInitializeRequest(body)) return fail(res, 400, "no valid session");
+        // Unknown session (e.g. the host restarted): 404 tells the client to start a new session (MCP spec).
+        if (sid) return fail(res, 404, "session not found");
+        if (!isInitializeRequest(body)) return fail(res, 400, "no valid session");
         const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
           enableDnsRebindingProtection: true,
@@ -86,7 +88,7 @@ export async function serveMcpHttp(agent: WhisperAgent, o: McpHttpOptions): Prom
         return await transport.handleRequest(req, res, body);
       }
       if ((req.method === "GET" || req.method === "DELETE") && existing) return await existing.handleRequest(req, res);
-      return fail(res, 400, "no valid session");
+      return fail(res, sid ? 404 : 400, sid ? "session not found" : "no valid session");
     } catch (e) {
       if (!res.headersSent) fail(res, 400, (e as Error).message);
     }
