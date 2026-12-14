@@ -32,6 +32,29 @@ export async function serveMcpHttp(agent: WhisperAgent, o: McpHttpOptions): Prom
   const host = o.host ?? "127.0.0.1";
   const expected = Buffer.from(`Bearer ${o.token}`);
   const transports = new Map<string, StreamableHTTPServerTransport>();
+  /** Last request time per session: clients often exit without closing their session. */
+  const lastSeen = new Map<string, number>();
+  const ACTIVE_MS = 3 * 60_000;
+  const active = () => [...lastSeen.values()].filter((t) => Date.now() - t < ACTIVE_MS).length;
+  let reported = 0;
+  const report = () => {
+    const n = active();
+    if (n !== reported) {
+      reported = n;
+      o.onSessionChange?.(n);
+    }
+  };
+  const sweep = setInterval(() => {
+    for (const [id, t] of lastSeen) {
+      if (Date.now() - t > 30 * 60_000) {
+        lastSeen.delete(id);
+        void transports.get(id)?.close().catch(() => {});
+        transports.delete(id);
+      }
+    }
+    report();
+  }, 15_000);
+  sweep.unref();
   let port = o.port ?? 0;
 
   const authorized = (req: IncomingMessage) => {
@@ -66,6 +89,10 @@ export async function serveMcpHttp(agent: WhisperAgent, o: McpHttpOptions): Prom
       if (!authorized(req)) return fail(res, 401, "unauthorized");
       const sid = req.headers["mcp-session-id"];
       const existing = typeof sid === "string" ? transports.get(sid) : undefined;
+      if (existing && typeof sid === "string") {
+        lastSeen.set(sid, Date.now());
+        report();
+      }
       if (req.method === "POST") {
         const body = await readBody(req);
         if (existing) return await existing.handleRequest(req, res, body);
@@ -78,11 +105,15 @@ export async function serveMcpHttp(agent: WhisperAgent, o: McpHttpOptions): Prom
           allowedHosts: [`127.0.0.1:${port}`, `localhost:${port}`],
           onsessioninitialized: (id) => {
             transports.set(id, transport);
-            o.onSessionChange?.(transports.size);
+            lastSeen.set(id, Date.now());
+            report();
           },
         });
         transport.onclose = () => {
-          if (transport.sessionId && transports.delete(transport.sessionId)) o.onSessionChange?.(transports.size);
+          if (transport.sessionId && transports.delete(transport.sessionId)) {
+            lastSeen.delete(transport.sessionId);
+            report();
+          }
         };
         await createMcpServer(agent).connect(transport);
         return await transport.handleRequest(req, res, body);
@@ -102,8 +133,10 @@ export async function serveMcpHttp(agent: WhisperAgent, o: McpHttpOptions): Prom
   return {
     url: `http://${host}:${port}/mcp`,
     port,
-    sessions: () => transports.size,
+    /** Sessions with a request in the last 3 minutes. */
+    sessions: () => active(),
     close: async () => {
+      clearInterval(sweep);
       for (const t of transports.values()) await t.close().catch(() => {});
       transports.clear();
       await new Promise<void>((r) => server.close(() => r()));

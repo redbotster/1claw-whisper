@@ -277,3 +277,18 @@ describe("receipts", () => {
     expect(await b.messages()).toHaveLength(1);
   });
 });
+
+describe("resend loop", () => {
+  it("stops resending once the receipt arrives, even mid-publish", async () => {
+    const bus = new MemoryBus({ latencyMs: 5 });
+    const a = await agent(bus, "a");
+    const b = await agent(bus, "b");
+    await a.addContact(b.cardString);
+    let sends = 0;
+    a.on("wire", (e) => e.direction === "out" && e.kind === "dm" && sends++);
+    const r = await a.sendText(b.id, "once", { waitForAck: true, ackTimeoutMs: 5000 });
+    expect(r.acked).toBe(true);
+    await settle(2500); // longer than the first two retry delays
+    expect(sends).toBe(1);
+  });
+});

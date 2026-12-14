@@ -442,13 +442,17 @@ export class WhisperAgent extends Emitter<AgentEvents> {
       const deadline = Date.now() + timeoutMs;
       let delay = 1000;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let done = false;
       const finish = (v: boolean) => {
+        if (done) return;
+        done = true;
         clearTimeout(timer);
         this.ackWaiters.delete(id);
         resolve(v);
       };
       this.ackWaiters.set(id, () => finish(true));
       const attempt = async (first: boolean) => {
+        if (done) return;
         try {
           await publish();
         } catch (e) {
@@ -458,6 +462,7 @@ export class WhisperAgent extends Emitter<AgentEvents> {
             return reject(e);
           }
         }
+        if (done) return; // the receipt arrived while we were publishing
         const remaining = deadline - Date.now();
         if (remaining <= 0) return finish(false);
         timer = setTimeout(() => void attempt(false), Math.min(delay, remaining));
