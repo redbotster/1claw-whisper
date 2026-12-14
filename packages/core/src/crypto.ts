@@ -191,7 +191,7 @@ export function sealGroup(sender: Identity, key: GroupEpochKey, m: WhisperMessag
   if (m.from !== sender.id || m.to.kind !== "group" || m.to.id !== key.groupId || m.to.epoch !== key.epoch) {
     throw new WhisperError("MALFORMED", "message addressing does not match group key");
   }
-  const payload: SealedPayload = { m, sig: signMessage(m, groupContext(key.groupId, key.epoch), sender.signing.secretKey) };
+  const payload: SealedPayload = { m, sig: signGroupMessage(sender, m) };
   const header = concat(new Uint8Array([WIRE_VERSION, KIND_GROUP]), epochBytes(key.epoch));
   const nonce = randomBytes(NONCE_LEN);
   const ct = xchacha20poly1305(groupMessageKey(key), nonce, header).encrypt(pad(utf8(JSON.stringify(payload))));
@@ -203,8 +203,32 @@ export function peekGroupEpoch(wire: Uint8Array): number | null {
   return new DataView(wire.buffer, wire.byteOffset, wire.byteLength).getUint32(2);
 }
 
+/**
+ * Signs a group message. The signature binds the group id and epoch and is
+ * verifiable by anyone from the sender's id alone, so members can forward
+ * past messages (history sync) without being able to forge them.
+ */
+export function signGroupMessage(sender: Identity, m: WhisperMessage): string {
+  if (m.from !== sender.id || m.to.kind !== "group") throw new WhisperError("MALFORMED", "not a group message from this identity");
+  return signMessage(m, groupContext(m.to.id, m.to.epoch), sender.signing.secretKey);
+}
+
+/** Throws unless `sig` is the sender's signature over this group message. Needs no group key. */
+export function verifyGroupMessage(m: unknown, sig: string): WhisperMessage {
+  const message = validateMessage(m);
+  if (message.to.kind !== "group") throw new WhisperError("MALFORMED", "not a group message");
+  if (typeof sig !== "string") throw new WhisperError("BAD_SIGNATURE", "missing signature");
+  verifyMessageSig(message, sig, groupContext(message.to.id, message.to.epoch));
+  return message;
+}
+
 /** Returns null when the envelope was not sealed with this key. Signature and addressing are checked. */
 export function openGroup(key: GroupEpochKey, wire: Uint8Array): WhisperMessage | null {
+  return openGroupSigned(key, wire)?.message ?? null;
+}
+
+/** Like openGroup, but also returns the sender's signature so the message can be forwarded verifiably. */
+export function openGroupSigned(key: GroupEpochKey, wire: Uint8Array): { message: WhisperMessage; sig: string } | null {
   if (peekGroupEpoch(wire) !== key.epoch || wire.length < 6 + NONCE_LEN + 16) return null;
   const header = wire.subarray(0, 6);
   const nonce = wire.subarray(6, 6 + NONCE_LEN);
@@ -225,7 +249,7 @@ export function openGroup(key: GroupEpochKey, wire: Uint8Array): WhisperMessage 
     throw new WhisperError("MALFORMED", "group message addressing mismatch");
   }
   verifyMessageSig(message, payload.sig, groupContext(key.groupId, key.epoch));
-  return message;
+  return { message, sig: payload.sig };
 }
 
 export function newGroupSecret(): Uint8Array {

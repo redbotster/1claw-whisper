@@ -82,6 +82,12 @@ export function describe(m: WhisperMessage, names: Names, seqOf: (id: string) =>
     }
     case "sys.group.state":
       return { label: "group key", text: `"${s(b.name)}" epoch ${s(b.epoch)}, ${((b.members as unknown[]) ?? []).length} members (secret hidden)` };
+    case "sys.hello":
+      return { label: "online", text: "came online (re-send anything you are holding for them)" };
+    case "sys.group.sync":
+      return { label: "sync", text: `asks for messages since ${new Date(Number(b.since) || 0).toLocaleTimeString()} (has epoch ${s(b.epoch)})` };
+    case "sys.group.history":
+      return { label: "history", text: `${((b.messages as unknown[]) ?? []).length} signed message(s) forwarded` };
     case "sys.group.leave":
       return { label: "group", text: "member left" };
     case "sys.group.removed":

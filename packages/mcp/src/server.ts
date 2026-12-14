@@ -49,6 +49,7 @@ export function renderMessage(s: StoredMessage, names: Map<string, string>): str
     `from_id="${m.from}"`,
     `type="${m.type}"`,
     s.senderTrust ? `senderTrust="${s.senderTrust}"` : "",
+    s.via ? `forwardedBy="${names.get(s.via) ?? s.via}"` : "",
     m.thread ? `thread="${m.thread}"` : "",
     m.replyTo ? `replyTo="${m.replyTo}"` : "",
     `sent="${new Date(m.ts).toISOString()}"`,

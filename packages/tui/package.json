@@ -12,7 +12,8 @@
     }
   },
   "bin": {
-    "whisper-tui": "./dist/bin.js"
+    "whisper-tui": "./dist/bin.js",
+    "whisper-doctor": "./dist/doctor.js"
   },
   "files": [
     "dist"

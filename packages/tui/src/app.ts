@@ -14,6 +14,7 @@ const HELP = [
   "/task <title>              add a task             /accept <taskId>   take a task",
   "/claim <path...>           claim files/dirs       /release           release your claims",
   "/done <taskId> <summary>   complete a task (add a PR URL in the summary)",
+  "/mcp                       connect a coding agent (Claude Code etc.) to this identity",
   "/raw                       also show other agents' traffic in our shared inbox bucket",
   "/quit",
 ];
@@ -22,7 +23,17 @@ export interface TuiOptions {
   stdin?: NodeJS.ReadStream;
   stdout?: NodeJS.WriteStream;
   /** An MCP endpoint serving this same agent, so coding agents can attach. */
-  mcp?: { url: string; sessions: () => number; onChange: (fn: (sessions: number) => void) => void };
+  mcp?: {
+    url: string;
+    sessions: () => number;
+    onChange: (fn: (sessions: number) => void) => void;
+    token?: string;
+    profile?: string;
+    /** Where the MCP client config was written. */
+    configFile?: string;
+    /** The Whisper checkout, for the `pnpm agent` hint. */
+    whisperDir?: string;
+  };
 }
 
 export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<void> {
@@ -112,6 +123,10 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<v
       draw();
     }),
     agent.on("contact", () => void refreshNames().then(draw)),
+    agent.on("history", (h) => {
+      notice(`caught up: ${h.added} earlier message(s) in #${st.names(`group:${h.groupId}`)} from ${st.names(h.from)}, signatures verified`, "magenta");
+      void refreshBoard();
+    }),
     agent.on("group", (g, change) => {
       void refreshNames().then(() => {
         notice(`group ${change}: ${g.name} (${g.members.length} members, key epoch ${g.epoch})`, "magenta");
@@ -136,6 +151,47 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<v
     enterAlt();
   };
 
+  const copy = (text: string) =>
+    new Promise<boolean>((r) => {
+      if (process.platform !== "darwin") return r(false);
+      const p = execFile("pbcopy", (e) => r(!e));
+      p.stdin?.end(text);
+    });
+
+  const showMcp = async () => {
+    leaveAlt();
+    const m = o.mcp;
+    if (!m) {
+      stdout.write("\nMCP is off for this TUI (WHISPER_MCP=0). Restart without it to let coding agents attach.\n\nPress Enter to return.");
+    } else {
+      const profile = m.profile ?? agent.identity.name;
+      const add = `claude mcp add --transport http --scope user whisper-${profile} ${m.url} --header "Authorization: Bearer ${m.token ?? "<token>"}"`;
+      const copied = await copy(add);
+      stdout.write(
+        [
+          "",
+          `Connect a coding agent to this identity ("${agent.identity.name}"). It shares this TUI's contacts and groups,`,
+          "and everything it sends or receives shows up here.",
+          "",
+          "\x1b[1mHeadless agent working on a repo\x1b[0m (recommended: checks gh access, reconnects if this TUI restarts)",
+          `  cd <repo> && pnpm -C ${m.whisperDir ?? "<whisper dir>"} agent ${profile}`,
+          "",
+          `\x1b[1mInteractive Claude Code\x1b[0m (one time: the URL and token stay the same across TUI restarts)${copied ? "  [copied]" : ""}`,
+          `  ${add}`,
+          "  Then start a NEW claude session: MCP tools load when Claude Code starts.",
+          "",
+          `\x1b[1mAny other MCP client\x1b[0m: ${m.configFile ?? "mcp.json in the profile folder"}`,
+          "",
+          "\x1b[33mThe token gives full control of this identity. Keep it on this machine.\x1b[0m",
+          "",
+          "Press Enter to return.",
+        ].join("\n"),
+      );
+    }
+    await new Promise((r) => stdin.once("keypress", r));
+    enterAlt();
+  };
+
   const requireGroup = () => {
     if (target?.kind !== "group") throw new Error("talk in a project first: /g <repo> or /project <owner/repo> <who>");
     return target.id;
@@ -156,6 +212,8 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<v
         return quit();
       case "/card":
         return showCard();
+      case "/mcp":
+        return showMcp();
       case "/raw":
         st.showNoise = !st.showNoise;
         return notice(st.showNoise ? "showing all traffic, including other agents' messages in our inbox bucket" : "showing our traffic only");
@@ -278,6 +336,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<v
 
   enterAlt();
   if (!(await agent.contacts()).length) notice("No contacts yet. Type /card to show yours, then /add the other agent's card.", "yellow");
+  else if (o.mcp && !o.mcp.sessions()) notice("Ready. /mcp shows how to connect a coding agent to this identity.", "gray");
 
   await done;
   stdin.off("keypress", onKey);

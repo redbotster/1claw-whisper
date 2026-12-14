@@ -10,11 +10,13 @@ import {
   newGroupSecret,
   newMessageId,
   openDirect,
-  openGroup,
+  openGroupSigned,
   randomBytes,
   sealDirect,
   sealGroup,
   serializeIdentity,
+  signGroupMessage,
+  verifyGroupMessage,
   toB64u,
   toHex,
   WhisperError,
@@ -32,7 +34,16 @@ import {
 } from "@1claw/whisper-core";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { Emitter } from "./emitter.js";
-import { CONTROL_PREFIX, MessageTypes, type AckBody, type GroupRefBody, type GroupSnapshot } from "./protocol.js";
+import {
+  CONTROL_PREFIX,
+  MessageTypes,
+  type AckBody,
+  type GroupHistoryBody,
+  type GroupRefBody,
+  type GroupSnapshot,
+  type GroupSyncBody,
+  type SignedGroupMessage,
+} from "./protocol.js";
 
 // ------------------------------------------------------------------ types
 
@@ -57,6 +68,24 @@ export interface GroupState {
   admins: string[];
   createdBy: string;
   createdAt: number;
+  /** Messages from before a member joined that the adding admin shares with them. 0 = none. */
+  history?: number;
+  /** Join time per member id. */
+  joinedAt?: Record<string, number>;
+}
+
+/** Admin bookkeeping: a member that has not confirmed the current group key yet. */
+interface PendingKey {
+  epoch: number;
+  /** Ids of the state messages sent for this epoch: a receipt for any of them confirms. */
+  msgIds: string[];
+  attempts: number;
+  nextAt: number;
+  lastSentAt?: number;
+  /** When they became unconfirmed: if they missed the first delivery, they get messages from after this. */
+  since: number;
+  /** Share pre-join history once they confirm (new member). */
+  welcome?: boolean;
 }
 
 export interface GroupInfo {
@@ -80,6 +109,10 @@ export interface StoredMessage<B = unknown> {
   acked?: boolean;
   /** Inbound only: the sender's trust level when the message arrived. */
   senderTrust?: Trust;
+  /** Group messages: the sender's signature, kept so the message can be forwarded verifiably. */
+  sig?: string;
+  /** Set when the message arrived as forwarded history; the agent id that forwarded it. */
+  via?: string;
 }
 
 export type ContactPolicy =
@@ -130,6 +163,19 @@ export interface AgentOptions {
   groupConfirmTimeoutMs?: number;
   /** Previous group epochs whose keys are kept, so late messages can still be read. Default 1. */
   groupEpochGrace?: number;
+  /**
+   * Messages from before they joined that new members get, as signed history. Default 200, 0 disables
+   * (then newcomers see only what is sent after they join). Set per group with createGroup's `history`.
+   */
+  groupHistory?: number;
+  /** First retry delay for group keys a member has not confirmed; doubles up to 10 min. Default 15 s. */
+  groupRedeliverMs?: number;
+  /**
+   * On start, tell contacts seen in the last 7 days that we are online, so an admin holding a group key
+   * for us re-sends it at once instead of on its backoff. Reveals to those contacts that we came online.
+   * Default true.
+   */
+  announceOnStart?: boolean;
   plugins?: WhisperPlugin[];
   logger?: Logger;
 }
@@ -187,6 +233,8 @@ type AgentEvents = {
   ack: [{ id: string; from: string }];
   contact: [Contact];
   group: [GroupInfo, "joined" | "updated" | "left" | "removed"];
+  /** Forwarded group history was stored. */
+  history: [{ groupId: string; from: string; added: number }];
   error: [WhisperError | Error];
 };
 
@@ -196,6 +244,7 @@ const K = {
   group: (id: string) => `group/${id}`,
   msg: (ts: number, id: string) => `msg/${String(ts).padStart(15, "0")}-${id}`,
   msgIndex: (id: string) => `msgidx/${id}`,
+  pending: (groupId: string) => `gpending/${groupId}`,
   meta: (k: string) => `meta/${k}`,
 };
 
@@ -231,6 +280,10 @@ export class WhisperAgent extends Emitter<AgentEvents> {
   private queue: Promise<void> = Promise.resolve();
   private msgCount = 0;
   private wireSeq = 0;
+  private redeliverTimer?: ReturnType<typeof setInterval>;
+  /** "<groupId>/<agentId>" -> last time we answered their sync request */
+  private readonly syncAnswered = new Map<string, number>();
+  private pendingLock: Promise<unknown> = Promise.resolve();
 
   private constructor(identity: Identity, opts: AgentOptions) {
     super();
@@ -248,6 +301,9 @@ export class WhisperAgent extends Emitter<AgentEvents> {
       maxStoredMessages: opts.maxStoredMessages ?? 5000,
       groupEpochGrace: opts.groupEpochGrace ?? 1,
       groupConfirmTimeoutMs: opts.groupConfirmTimeoutMs ?? 20_000,
+      groupHistory: opts.groupHistory ?? 200,
+      groupRedeliverMs: opts.groupRedeliverMs ?? 15_000,
+      announceOnStart: opts.announceOnStart ?? true,
     };
     this.plugins = opts.plugins ?? [];
     this.log = opts.logger ?? noopLogger;
@@ -285,11 +341,25 @@ export class WhisperAgent extends Emitter<AgentEvents> {
       await this.catchUp(since).catch((e) => this.log.warn("catch-up failed", e));
     }
     await this.opts.store.set(K.meta("lastOnline"), Date.now());
+
+    // Most transports keep no history for us, so ask the other members for what we missed while offline,
+    // and keep re-sending group keys that members have not confirmed.
+    // Give push-style transports a moment to activate subscriptions, or the replies are lost.
+    const settleMs = this.opts.transports.some((t) => t.name !== "memory") ? 2500 : 0;
+    setTimeout(() => {
+      if (!this.running) return;
+      void this.syncGroups(lastOnline).catch((e) => this.log.warn("group sync failed", e));
+      if (this.opts.announceOnStart) void this.announce().catch((e) => this.log.warn("announce failed", e));
+    }, settleMs).unref?.();
+    this.redeliverTimer = setInterval(() => void this.redeliverKeys().catch((e) => this.log.warn("key redelivery failed", e)), Math.max(1000, Math.floor(this.opts.groupRedeliverMs / 3)));
+    this.redeliverTimer.unref?.();
+    void this.redeliverKeys(true).catch(() => {});
   }
 
   async stop() {
     if (!this.running) return;
     this.running = false;
+    clearInterval(this.redeliverTimer);
     await this.opts.store.set(K.meta("lastOnline"), Date.now());
     for (const unsubs of this.subs.values()) for (const u of unsubs) await u().catch(() => {});
     this.subs.clear();
@@ -520,11 +590,13 @@ export class WhisperAgent extends Emitter<AgentEvents> {
       admins: g.admins,
       createdBy: g.createdBy,
       createdAt: g.createdAt,
+      history: g.history,
+      joinedAt: g.joinedAt,
     };
   }
 
   /** Creates an encrypted group and invites the given contacts (ids, aliases or names). */
-  async createGroup(name: string, members: string[] = [], opts: { admins?: string[] } = {}): Promise<GroupInfo> {
+  async createGroup(name: string, members: string[] = [], opts: { admins?: string[]; history?: number } = {}): Promise<GroupInfo> {
     const cards: Record<string, ContactCard> = { [this.id]: this._card };
     for (const ref of members) {
       const c = await this.resolveContact(ref);
@@ -545,22 +617,34 @@ export class WhisperAgent extends Emitter<AgentEvents> {
       admins,
       createdBy: this.id,
       createdAt: Date.now(),
+      history: Math.max(0, Math.floor(opts.history ?? this.opts.groupHistory)),
     };
+    g.joinedAt = Object.fromEntries(Object.keys(cards).map((id) => [id, g.createdAt]));
     await this.saveGroup(g);
     await this.broadcastState(g, true);
     this.emit("group", this.toInfo(g), "joined");
     return this.toInfo(g);
   }
 
-  /** Adds members (admin only). Starts a new epoch so newcomers cannot read earlier traffic. */
+  /**
+   * Adds members (admin only) and starts a new epoch. Newcomers get the group's last `history`
+   * messages (signed by their authors, so they cannot be forged) once they confirm the key;
+   * with history 0 they cannot read anything sent before they joined.
+   */
   async addMembers(groupRef: string, members: string[]): Promise<GroupInfo> {
     const g = await this.requireGroup(groupRef);
     this.requireAdmin(g);
+    const added: string[] = [];
+    g.joinedAt ??= {};
     for (const ref of members) {
       const c = await this.resolveContact(ref);
+      if (!g.members[c.card.id]) {
+        added.push(c.card.id);
+        g.joinedAt[c.card.id] = Date.now();
+      }
       g.members[c.card.id] = c.card;
     }
-    return this.rekey(g);
+    return this.rekey(g, true, new Set(added));
   }
 
   /** Removes members (admin only) and rekeys, so removed agents cannot read new messages. */
@@ -604,12 +688,12 @@ export class WhisperAgent extends Emitter<AgentEvents> {
     if (!g.admins.includes(this.id)) throw new WhisperError("NOT_AN_ADMIN", "only group admins can do this");
   }
 
-  private async rekey(g: GroupState, confirm = true): Promise<GroupInfo> {
+  private async rekey(g: GroupState, confirm = true, welcome?: Set<string>): Promise<GroupInfo> {
     g.epoch += 1;
     g.secrets[String(g.epoch)] = toB64u(newGroupSecret());
     this.pruneSecrets(g);
     await this.saveGroup(g);
-    await this.broadcastState(g, confirm);
+    await this.broadcastState(g, confirm, welcome);
     this.emit("group", this.toInfo(g), "updated");
     return this.toInfo(g);
   }
@@ -625,19 +709,214 @@ export class WhisperAgent extends Emitter<AgentEvents> {
    * reach the topic before they listen. Never confirm from inside the
    * inbound queue: the receipts arrive through that same queue.
    */
-  private async broadcastState(g: GroupState, confirm: boolean) {
-    const snap = this.snapshot(g);
-    const results = await Promise.all(
-      Object.values(g.members)
-        .filter((c) => c.id !== this.id)
-        .map((c) =>
-          this.sendControlTo(c, MessageTypes.GroupState, snap, confirm).catch((e) => {
-            this.log.warn(`group state to ${c.id} failed`, e);
-            return false;
-          }),
-        ),
-    );
-    if (confirm && results.some((r) => !r)) this.log.warn(`${results.filter((r) => !r).length} member(s) did not confirm group "${g.name}" epoch ${g.epoch}`);
+  private async broadcastState(g: GroupState, confirm: boolean, welcome?: Set<string>) {
+    const others = Object.values(g.members).filter((c) => c.id !== this.id);
+    // Record everyone as unconfirmed first: receipts clear entries, the redelivery loop retries the rest.
+    await this.updatePending(g.id, (pending) => {
+      for (const id of Object.keys(pending)) if (!g.members[id]) delete pending[id];
+      for (const c of others) {
+        const prev = pending[c.id];
+        pending[c.id] = {
+          epoch: g.epoch,
+          msgIds: [],
+          attempts: 0,
+          nextAt: Date.now() + this.opts.groupRedeliverMs,
+          since: prev?.since ?? Date.now(),
+          welcome: prev?.welcome || welcome?.has(c.id),
+        };
+      }
+    });
+    const results = await Promise.all(others.map((c) => this.sendKeyTo(g, c, confirm)));
+    if (confirm && results.some((r) => !r)) {
+      this.log.warn(`${results.filter((r) => !r).length} member(s) did not confirm group "${g.name}" epoch ${g.epoch}; will keep re-sending`);
+    }
+  }
+
+  private async getPending(groupId: string): Promise<Record<string, PendingKey>> {
+    return (await this.opts.store.get<Record<string, PendingKey>>(K.pending(groupId))) ?? {};
+  }
+
+  /** Read-modify-write of a group's pending keys, serialized so concurrent sends do not clobber each other. */
+  private updatePending<T>(groupId: string, fn: (p: Record<string, PendingKey>) => T): Promise<T> {
+    const run = this.pendingLock.then(async () => {
+      const p = await this.getPending(groupId);
+      const out = fn(p);
+      if (Object.keys(p).length) await this.opts.store.set(K.pending(groupId), p);
+      else await this.opts.store.delete(K.pending(groupId));
+      return out;
+    });
+    this.pendingLock = run.catch(() => {});
+    return run;
+  }
+
+  /** Sends the current group state to one member, always asking for a receipt. Returns whether it arrived (when waiting). */
+  private async sendKeyTo(g: GroupState, card: ContactCard, wait: boolean): Promise<boolean> {
+    const m = this.build({ kind: "dm", id: card.id }, MessageTypes.GroupState, this.snapshot(g), { ack: true });
+    await this.updatePending(g.id, (pending) => {
+      const p = pending[card.id];
+      if (!p) return;
+      if (p.epoch !== g.epoch) p.msgIds = [];
+      p.epoch = g.epoch;
+      p.msgIds = [...p.msgIds, m.id].slice(-10);
+      p.lastSentAt = Date.now();
+    });
+    const publish = () => this.publish(card.inbox, sealDirect(this.identity, this._card, card, m), { kind: "control", message: m });
+    try {
+      if (!wait) {
+        await publish();
+        return false;
+      }
+      return await this.publishUntilAcked(m.id, publish, this.opts.groupConfirmTimeoutMs);
+    } catch (e) {
+      this.log.warn(`group state to ${card.id} failed`, e);
+      return false;
+    }
+  }
+
+  /**
+   * Re-sends group keys to members that have not confirmed them, with exponential backoff.
+   * `now` retries every entry immediately (on start, or when a member shows signs of life).
+   */
+  private async redeliverKeys(now = false, onlyMember?: string) {
+    if (!this.running) return;
+    for (const [, g] of await this.opts.store.list<GroupState>(K.group(""))) {
+      if (!g.admins.includes(this.id)) continue;
+      const due = await this.updatePending(g.id, (pending) => {
+        const out: ContactCard[] = [];
+        for (const [id, p] of Object.entries(pending)) {
+          const card = g.members[id];
+          if (!card) {
+            delete pending[id];
+            continue;
+          }
+          if (onlyMember && id !== onlyMember) continue;
+          if (!now && p.nextAt > Date.now()) continue;
+          if (now && p.lastSentAt && Date.now() - p.lastSentAt < 5000) continue; // just sent: don't flood
+          p.attempts += 1;
+          // After a sign of life, follow up soon in case this copy is lost too; otherwise back off.
+          p.nextAt = Date.now() + (onlyMember ? Math.min(this.opts.groupRedeliverMs, 5000) : Math.min(this.opts.groupRedeliverMs * 2 ** p.attempts, 10 * 60_000));
+          out.push(card);
+        }
+        return out;
+      });
+      for (const card of due) await this.sendKeyTo(g, card, false);
+    }
+  }
+
+  /** A member confirmed the key: stop re-sending, and welcome newcomers with the group's recent history. */
+  private async keyConfirmed(ackedIds: string[], from: string) {
+    for (const [, g] of await this.opts.store.list<GroupState>(K.group(""))) {
+      if (!g.admins.includes(this.id)) continue;
+      const p = await this.updatePending(g.id, (pending) => {
+        const e = pending[from];
+        if (!e || !e.msgIds.some((id) => ackedIds.includes(id))) return undefined;
+        delete pending[from];
+        return e;
+      });
+      if (!p) continue;
+      const card = g.members[from];
+      if (!card) continue;
+      // Newcomers get the group's recent history; members that missed the first delivery get what was posted meanwhile.
+      if (p.welcome) await this.sendHistory(g, card, 0, true);
+      else if (p.attempts > 0) await this.sendHistory(g, card, p.since - 2 * 60_000);
+    }
+  }
+
+  /** Someone we may owe a group key just sent us something: retry now instead of waiting for the backoff. */
+  private nudge(agentId: string) {
+    void this.redeliverKeys(true, agentId).catch(() => {});
+  }
+
+  private async announce() {
+    const inGroups = new Set<string>();
+    for (const [, g] of await this.opts.store.list<GroupState>(K.group(""))) for (const id of Object.keys(g.members)) inGroups.add(id);
+    const recent = (await this.contacts())
+      .filter((c) => c.trust !== "blocked" && !inGroups.has(c.card.id) && (c.lastSeenAt ?? c.addedAt) > Date.now() - 7 * 86400_000)
+      .slice(0, 50);
+    // Group peers already hear from us through the sync request.
+    await Promise.all(recent.map((c) => this.sendControlTo(c.card, MessageTypes.Hello, {}).catch(() => {})));
+  }
+
+  /** Asks the other members of every group for messages sent since we were last online. */
+  private async syncGroups(lastOnline: number) {
+    for (const [, g] of await this.opts.store.list<GroupState>(K.group(""))) {
+      const mine = await this.messages({ conversation: `group:${g.id}`, limit: 1 });
+      const latest = Math.max(lastOnline, mine[0]?.message.ts ?? 0, g.joinedAt?.[this.id] ?? g.createdAt);
+      const body: GroupSyncBody = { groupId: g.id, epoch: g.epoch, since: latest - 2 * 60_000 };
+      const peers = Object.values(g.members).filter((c) => c.id !== this.id).slice(0, 24);
+      await Promise.all(peers.map((c) => this.sendControlTo(c, MessageTypes.GroupSync, body).catch(() => {})));
+    }
+  }
+
+  /**
+   * Forwards signed group messages to one member. Never sends anything from before they
+   * joined, except the group's `history` allowance when welcoming a newcomer.
+   */
+  private async sendHistory(g: GroupState, card: ContactCard, since: number, welcome = false) {
+    const joined = g.joinedAt?.[card.id] ?? g.createdAt;
+    const all = (await this.messages({ conversation: `group:${g.id}` })).filter((s) => s.sig && s.message.from !== card.id);
+    const after = all.filter((s) => s.message.ts >= joined && s.message.ts > since);
+    const before = welcome && (g.history ?? 0) > 0 ? all.filter((s) => s.message.ts < joined).slice(-(g.history ?? 0)) : [];
+    const items: SignedGroupMessage[] = [...before, ...after].slice(-1000).map((s) => ({ m: s.message, sig: s.sig! }));
+    if (!items.length) return;
+    // Chunk well under the message size cap.
+    let batch: SignedGroupMessage[] = [];
+    let size = 0;
+    const flush = async () => {
+      if (!batch.length) return;
+      await this.sendControlTo(card, MessageTypes.GroupHistory, { groupId: g.id, messages: batch } satisfies GroupHistoryBody).catch((e) => this.log.warn("history send failed", e));
+      batch = [];
+      size = 0;
+    };
+    for (const it of items) {
+      const n = JSON.stringify(it).length;
+      if (n > 48_000) continue;
+      if (size + n > 48_000) await flush();
+      batch.push(it);
+      size += n;
+    }
+    await flush();
+  }
+
+  /** Stores forwarded history after checking every signature. Messages from before we joined are stored as read. */
+  private async applyHistory(body: GroupHistoryBody, from: Contact) {
+    const g = await this.opts.store.get<GroupState>(K.group(body?.groupId));
+    if (!g || !g.members[from.card.id] || !Array.isArray(body.messages)) return;
+    const joined = g.joinedAt?.[this.id] ?? g.createdAt;
+    let added = 0;
+    for (const item of body.messages.slice(0, 2000)) {
+      let m: WhisperMessage;
+      try {
+        m = verifyGroupMessage(item?.m, item?.sig);
+      } catch (e) {
+        this.log.warn(`history from ${from.card.id}: dropped a message with a bad signature`, e);
+        continue;
+      }
+      if (m.to.kind !== "group" || m.to.id !== g.id || m.type.startsWith(CONTROL_PREFIX)) continue;
+      if (!(await this.acceptable(m).catch(() => false))) continue;
+      const own = m.from === this.id;
+      const sender = own ? undefined : await this.getContact(m.from);
+      if (sender?.trust === "blocked") continue;
+      let stored: StoredMessage | null = {
+        message: m,
+        direction: own ? "out" : "in",
+        conversation: `group:${g.id}`,
+        receivedAt: Date.now(),
+        read: own || m.ts < joined,
+        senderTrust: own ? undefined : sender?.trust ?? "unverified",
+        sig: item.sig,
+        via: from.card.id,
+      };
+      for (const p of this.plugins) {
+        if (!p.inbound || !stored) break;
+        stored = await p.inbound(stored, { agent: this });
+      }
+      if (!stored) continue;
+      await this.storeMessage(stored);
+      added++;
+      if (!stored.read) this.emit("message", stored);
+    }
+    if (added) this.emit("history", { groupId: g.id, from: from.card.id, added });
   }
 
   /** Returns whether a receipt arrived (always true without confirm). */
@@ -657,7 +936,7 @@ export class WhisperAgent extends Emitter<AgentEvents> {
     if (!g.members[this.id]) throw new WhisperError("NOT_A_MEMBER", "not a member of this group");
     const key = this.epochKey(g);
     const m = await this.applyOutbound(this.build({ kind: "group", id: g.id, epoch: g.epoch }, type, body, { ...opts, waitForAck: false }));
-    await this.storeMessage({ message: m, direction: "out", conversation: `group:${g.id}`, receivedAt: Date.now(), read: true });
+    await this.storeMessage({ message: m, direction: "out", conversation: `group:${g.id}`, receivedAt: Date.now(), read: true, sig: signGroupMessage(this.identity, m) });
     await this.publish(groupTopicFor(key), sealGroup(this.identity, key, m), { kind: "group", message: m });
     return { id: m.id };
   }
@@ -813,6 +1092,7 @@ export class WhisperAgent extends Emitter<AgentEvents> {
       contact.lastSeenAt = Date.now();
       await this.opts.store.set(K.contact(m.from), contact);
     }
+    if (m.type !== MessageTypes.Ack) this.nudge(m.from);
 
     const stored: StoredMessage = {
       message: m,
@@ -838,8 +1118,9 @@ export class WhisperAgent extends Emitter<AgentEvents> {
   }
 
   private async handleGroup(env: InboundEnvelope, key: GroupEpochKey): Promise<Inbound> {
-    const m = openGroup(key, env.payload);
-    if (!m) return { outcome: "not-for-us" };
+    const opened = openGroupSigned(key, env.payload);
+    if (!opened) return { outcome: "not-for-us" };
+    const { message: m, sig } = opened;
     if (m.from === this.id) return { outcome: "duplicate", id: m.id }; // our own message echoed back
     const g = await this.opts.store.get<GroupState>(K.group(key.groupId));
     if (!g) return { outcome: "ignored", id: m.id };
@@ -847,8 +1128,10 @@ export class WhisperAgent extends Emitter<AgentEvents> {
     if (!(await this.acceptable(m))) return { outcome: "duplicate", id: m.id };
     const contact = await this.getContact(m.from);
     if (contact?.trust === "blocked") return { outcome: "ignored", id: m.id };
+    // Posting on an old epoch means they never got the new key.
+    if (key.epoch < g.epoch) this.nudge(m.from);
     await this.deliver(
-      { message: m, direction: "in", conversation: `group:${g.id}`, receivedAt: Date.now(), read: false, senderTrust: contact?.trust ?? "unverified" },
+      { message: m, direction: "in", conversation: `group:${g.id}`, receivedAt: Date.now(), read: false, senderTrust: contact?.trust ?? "unverified", sig },
       g.members[m.from]!,
     );
     return { outcome: "decrypted", id: m.id, message: m };
@@ -885,8 +1168,30 @@ export class WhisperAgent extends Emitter<AgentEvents> {
           this.ackWaiters.get(id)?.();
           this.emit("ack", { id, from: m.from });
         }
+        if (Array.isArray(body?.ids)) await this.keyConfirmed(body.ids, m.from);
         return;
       }
+      case MessageTypes.GroupSync: {
+        const body = m.body as GroupSyncBody;
+        const g = await this.opts.store.get<GroupState>(K.group(body?.groupId));
+        const card = g?.members[m.from];
+        if (!g || !card || typeof body.epoch !== "number" || typeof body.since !== "number") return;
+        const k = `${g.id}/${m.from}`;
+        if (Date.now() - (this.syncAnswered.get(k) ?? 0) < 30_000) return;
+        this.syncAnswered.set(k, Date.now());
+        if (body.epoch < g.epoch && g.admins.includes(this.id)) {
+          await this.updatePending(g.id, (pending) => {
+            pending[m.from] ??= { epoch: g.epoch, msgIds: [], attempts: 0, nextAt: Date.now() + this.opts.groupRedeliverMs, since: body.since };
+          });
+          await this.sendKeyTo(g, card, false);
+        }
+        await this.sendHistory(g, card, body.since);
+        return;
+      }
+      case MessageTypes.GroupHistory:
+        return this.applyHistory(m.body as GroupHistoryBody, from);
+      case MessageTypes.Hello:
+        return; // handleDirect already nudged any key we owe them
       case MessageTypes.GroupState:
         return this.applyGroupState(m.body as GroupSnapshot, from);
       case MessageTypes.GroupLeave: {
@@ -944,6 +1249,8 @@ export class WhisperAgent extends Emitter<AgentEvents> {
       admins: snap.admins.filter((a) => members[a]),
       createdBy: snap.createdBy,
       createdAt: snap.createdAt,
+      history: typeof snap.history === "number" ? snap.history : existing?.history,
+      joinedAt: snap.joinedAt && typeof snap.joinedAt === "object" ? snap.joinedAt : existing?.joinedAt,
     };
     this.pruneSecrets(g);
     // Learn the other members' cards, so they can be messaged directly.

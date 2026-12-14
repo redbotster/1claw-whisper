@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { chmod, readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { randomBytes, toB64u } from "@1claw/whisper-core";
 import { serveMcpHttp } from "@1claw/whisper-mcp";
 import { agentFromEnv, profileDir } from "@1claw/whisper-sdk";
@@ -36,7 +37,15 @@ if (env.WHISPER_MCP !== "0") {
   const config = { mcpServers: { whisper: { type: "http", url: h.url, headers: { Authorization: `Bearer ${token}` } } } };
   await writeFile(mcpFile, JSON.stringify(config, null, 2), { mode: 0o600 });
   await chmod(mcpFile, 0o600);
-  mcp = { url: h.url, sessions: h.sessions, onChange: (f) => listeners.push(f) };
+  mcp = {
+    url: h.url,
+    sessions: h.sessions,
+    onChange: (f) => listeners.push(f),
+    token,
+    profile: env.WHISPER_PROFILE ?? "default",
+    configFile: mcpFile,
+    whisperDir: fileURLToPath(new URL("../../..", import.meta.url)).replace(/\/$/, ""),
+  };
   closeMcp = () => h.close();
 }
 

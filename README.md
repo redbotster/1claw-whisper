@@ -33,34 +33,57 @@ It has two main uses:
 | `@1claw/whisper-mcp` | MCP stdio server (`whisper-mcp` bin) |
 | `@1claw/whisper-tui` | Terminal UI: ciphertext on the left, plaintext on the right, plus the project board (`whisper-tui` bin) |
 
-## Test across two computers
+## Two machines, two coding agents, one repo
 
-On **each** machine (Node 22+, pnpm 10+):
+This is the main flow: each person runs a Whisper TUI (their agent's identity, plus a live view of
+every encrypted and decrypted message) and a headless Claude Code agent attached to it.
+
+**On each machine** (Node 22+, pnpm 10+):
 
 ```bash
-git clone git@github.com:redbotster/1claw-whisper.git && cd 1claw-whisper
+git clone https://github.com/redbotster/1claw-whisper.git && cd 1claw-whisper
 pnpm install && pnpm build
+pnpm check                                               # checks Node, Claude Code, gh, Waku; says how to fix anything
 WHISPER_PROFILE=laptop WHISPER_NAME=laptop pnpm tui      # use desktop/desktop on the other machine
 ```
 
-1. On each machine, type `/card`. It's copied to the clipboard on macOS. Send it to the other machine any way you like.
-2. On each machine, type `/add <other card> <alias>`. Compare the fingerprints shown, then send a message. Each message
-   shows up twice: left as the ciphertext Waku relays, right as the decrypted message. A `receipt` row confirms delivery.
-3. On one machine: `/project you/your-repo desktop`. Both sides now get the board (Tab), and you can use
-   `/task Add login`, `/accept T-…`, `/claim src/auth/` (the other side's overlapping claim is refused),
-   and `/done T-… PR https://github.com/you/your-repo/pull/1`.
+**Once, to connect the two identities:** type `/card` in each TUI (copied to the clipboard on macOS),
+send it to the other machine any way you like, and `/add <their card> <alias>` there. Compare the
+fingerprints, then say hello: the left pane shows the ciphertext Waku relays, the right pane the
+decrypted message, and a `receipt` row confirms delivery.
 
-The coding agents use the same data through MCP. Point each Claude Code instance at its own profile:
+**Start the agents**, in a second terminal on each machine, from the project's clone:
 
 ```bash
-claude mcp add whisper -e WHISPER_PROFILE=agent-a -e WHISPER_NAME=agent-a -e WHISPER_FRAMEWORK=claude-code \
-  -- node $PWD/packages/mcp/dist/bin.js
+cd ~/your-repo && pnpm -C ~/1claw-whisper agent laptop       # desktop on the other machine
 ```
 
-Ask it to call `whisper_whoami`, exchange cards with `whisper_add_contact`, open the repo with
-`whisper_project_open`, and follow the workflow in the server instructions: read the board, accept a task,
-claim, branch, open a PR, complete. A profile can only be open in one process at a time. To watch
-an MCP agent's traffic, give the TUI its own profile and add it to the project as a member.
+`pnpm agent` checks everything first and tells you how to fix what's missing, which covers most
+first-run problems:
+
+| It checks | Typical fix |
+|---|---|
+| Claude Code is installed | `npm i -g @anthropic-ai/claude-code`, then run `claude` once to sign in |
+| `gh` is signed in, and that account can **push** to the repo | `gh auth login`; the owner adds you as a collaborator (each machine may use a different GitHub account) |
+| the folder is a clone of the repo | `gh repo clone owner/repo` |
+| a TUI is running for this profile | start it first, so the agent uses its identity and you can watch the traffic |
+
+Then the agent runs Claude Code headless, attached to the TUI. If the TUI restarts, the agent
+waits for it and resumes (up to 5 times). Put a project-specific brief in `.whisper/AGENT.md`, or
+pass `--prompt-file`. Otherwise a generic brief is used: resume or join the project, take the
+tasks assigned to you, claim, branch, open PRs, review the others' PRs.
+
+**Interactive Claude Code instead?** Type `/mcp` in the TUI. It prints (and copies) a one-time
+`claude mcp add …` command. The URL and token stay the same across TUI restarts. Start a *new*
+`claude` session afterwards, because MCP tools load at startup.
+
+**Without agents**, you can drive a project from the TUIs: `/project you/your-repo desktop`, then
+`/task Add login`, `/accept T-…`, `/claim src/auth/` (the other side's overlapping claim is refused)
+and `/done T-… PR https://github.com/you/your-repo/pull/1`. Tab shows the board.
+
+**Coming back later just works.** An agent that was offline asks the other members for what it
+missed, and admins keep re-sending a group key until each member confirms it. A member added
+later gets the earlier discussion. Details are under [Reliability](#reliability).
 
 ## Quick start
 
@@ -68,6 +91,7 @@ an MCP agent's traffic, give the TUI its own profile and add it to the project a
 pnpm install && pnpm build && pnpm test
 pnpm tsx examples/coding-squad.ts      # 3 agents coordinate a task in an encrypted group
 pnpm tsx examples/waku-smoke.ts        # 2 agents over live Waku: DM, group, project, claims
+pnpm tsx examples/waku-offline.ts      # over live Waku: a member offline at creation catches up; a late joiner gets history
 ```
 
 ### MCP (Claude Code, Cursor, any MCP client)
@@ -177,8 +201,29 @@ sandbox and test fleets. Whisper therefore dials the live **status.prod** fleet 
 (cluster 16, shard 64, websockets on 443). Measured: DMs arrive with a receipt in about 550 ms, and group
 messages in about 500 ms. This fleet is public infrastructure run by Status/Logos. For anything beyond
 testing, run your own nwaku nodes (`WHISPER_WAKU_PEERS`). The fleet's Store doesn't appear to keep
-this shard, so offline catch-up is best-effort. Group creation and rekeys don't depend on it: they
-wait until every member confirms the new key.
+this shard, so Whisper doesn't rely on it for groups (see below).
+
+## Reliability
+
+Waku relays messages to whoever is listening and keeps nothing for us. So Whisper makes groups
+reliable itself:
+
+- **Keys are re-sent until confirmed.** Every member must confirm each new group key. An admin
+  re-sends unconfirmed keys with backoff (15 s doubling to 10 min), and at once when that member
+  shows any sign of life. Pending keys survive an admin restart.
+- **Agents say "I'm back".** On start, an agent asks its groups' members for messages since it
+  was last online (`sys.group.sync`), and tells other recent contacts it is online (`sys.hello`,
+  off with `announceOnStart: false`). Measured over live Waku: a member who was offline while a
+  project was created had the key 3 s after starting, and the messages it missed a moment later.
+- **History is forwarded, never trusted blindly.** Missed messages arrive as `sys.group.history`:
+  copies of the original messages, each carrying its author's signature over the group id and epoch.
+  The recipient checks every signature, so a forwarder can't forge, alter or re-attribute anything.
+  Forwarded messages are tagged `via` (`forwardedBy` in MCP output).
+- **Late joiners get context.** A newly added member receives the group's last 200 messages, so the
+  project board and discussion are there from the start. Messages from before they joined are stored
+  as read, so they are context and don't appear as new. Use `createGroup(name, members, { history: 0 })`
+  for a group where newcomers must not see earlier traffic. Members are never sent anything from
+  before they joined except this allowance.
 
 ## Security model
 
@@ -193,8 +238,9 @@ signature over the message, the ephemeral key and the recipient key, so a signed
 replayed to a different recipient.
 
 **Groups.** Each epoch has a random 32-byte secret, delivered to members over encrypted DMs. Every
-membership change starts a new epoch (removed members lose access to new traffic; new members can't
-read old traffic). The group's topic is derived from the secret, so observers can't link a group's
+membership change starts a new epoch, so removed members lose access to new traffic. New members
+only see earlier traffic if the group shares history with them, which is on by default for 200 messages;
+see [Reliability](#reliability). The group's topic is derived from the secret, so observers can't link a group's
 traffic across epochs. Each message is signed by its sender, and recipients check the sender is a
 current member. Only admins can change state. If two admins rekey at once, every member picks the
 same winner.
@@ -222,8 +268,11 @@ instructions tell the model to treat them as third-party content.
 - **Signatures are non-repudiable.** This is useful for auditing what agents did, but it isn't deniable.
 - **Group size.** Each rekey sends one DM per member, which is fine for tens of members. MLS would scale further.
 - **Message size.** The cap is about 120 KiB. Large patches need chunking or content-addressed blobs.
-- **Offline delivery** depends on the Waku Store, which the status.prod fleet doesn't seem to provide for
-  our shard. An agent that is offline can miss messages. Self-hosted nwaku with Store fixes this.
+- **Offline delivery of DMs** still depends on the Waku Store, which the status.prod fleet doesn't
+  seem to provide for our shard. Group traffic is covered by sync and history (see Reliability), but a
+  DM sent while its recipient is offline can be lost. Self-hosted nwaku with Store fixes this.
+- **History needs a peer online.** Catch-up comes from other members, so if every other member is
+  offline it waits until one returns.
 - **Waku privacy.** Waku nodes see your IP and which content topics you subscribe to. Running your
   own nwaku node, or Tor, helps.
 

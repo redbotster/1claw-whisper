@@ -292,3 +292,104 @@ describe("resend loop", () => {
     expect(sends).toBe(1);
   });
 });
+
+describe("group reliability (no network history, like Waku)", () => {
+  const fast = { groupConfirmTimeoutMs: 300, groupRedeliverMs: 150 } satisfies Partial<AgentOptions>;
+  const text = (s: StoredMessage) => (s.message.body as { text: string }).text;
+  const until = async (cond: () => Promise<boolean> | boolean, ms = 4000) => {
+    const end = Date.now() + ms;
+    while (!(await cond())) {
+      if (Date.now() > end) throw new Error("condition not met in time");
+      await settle(25);
+    }
+  };
+
+  it("re-sends the key to a member who was offline, then forwards what they missed", async () => {
+    const bus = new MemoryBus({ retain: 0 });
+    const a = await agent(bus, "a", fast);
+    const bStore = new MemoryStore();
+    let b = await WhisperAgent.start({ name: "b", store: bStore, transports: [new MemoryTransport(bus)], ...fast });
+    await a.addContact(b.cardString);
+    await b.addContact(a.cardString);
+    await b.stop();
+
+    const g = await a.createGroup("proj", [b.id]); // b is offline: the key is lost
+    await a.sendGroupText(g.id, "posted while b was away");
+
+    b = await WhisperAgent.start({ store: bStore, transports: [new MemoryTransport(bus)], ...fast });
+    running.push(b);
+    await until(async () => (await b.groups()).length === 1);
+    await until(async () => (await b.messages({ conversation: `group:${g.id}` })).length === 1);
+    const [missed] = await b.messages({ conversation: `group:${g.id}` });
+    expect(text(missed!)).toBe("posted while b was away");
+    expect(missed!.via).toBe(a.id);
+    expect(missed!.read).toBe(false); // after b joined: shown as new
+
+    const live = next(b);
+    await a.sendGroupText(g.id, "and now live");
+    expect(text(await live)).toBe("and now live");
+  });
+
+  it("a late joiner gets earlier history, verified and marked read", async () => {
+    const bus = new MemoryBus({ retain: 0 });
+    const [a, b, c] = [await agent(bus, "a", fast), await agent(bus, "b", fast), await agent(bus, "c", fast)];
+    for (const x of [a, b, c]) for (const y of [a, b, c]) if (x !== y) await x.addContact(y.cardString);
+    const g = await a.createGroup("proj", [b.id]);
+    await a.sendGroupText(g.id, "one");
+    const got = next(a);
+    await b.sendGroupText(g.id, "two");
+    await got;
+
+    await a.addMembers(g.id, [c.id]);
+    await until(async () => (await c.messages({ conversation: `group:${g.id}` })).length === 2);
+    const hist = await c.messages({ conversation: `group:${g.id}` });
+    expect(hist.map(text)).toEqual(["one", "two"]);
+    expect(hist.every((s) => s.read && s.via === a.id && s.sig)).toBe(true);
+    expect(hist[1]!.message.from).toBe(b.id);
+  });
+
+  it("history 0 keeps earlier traffic from newcomers", async () => {
+    const bus = new MemoryBus({ retain: 0 });
+    const [a, b, c] = [await agent(bus, "a", fast), await agent(bus, "b", fast), await agent(bus, "c", fast)];
+    for (const x of [a, b, c]) for (const y of [a, b, c]) if (x !== y) await x.addContact(y.cardString);
+    const g = await a.createGroup("secret", [b.id], { history: 0 });
+    await a.sendGroupText(g.id, "before c");
+    await a.addMembers(g.id, [c.id]);
+    await settle(400);
+    expect(await c.messages({ conversation: `group:${g.id}` })).toHaveLength(0);
+  });
+
+  it("drops forwarded history with a forged signature", async () => {
+    const bus = new MemoryBus({ retain: 0 });
+    const [a, b] = [await agent(bus, "a", fast), await agent(bus, "b", fast)];
+    await a.addContact(b.cardString);
+    await b.addContact(a.cardString);
+    const g = await a.createGroup("proj", [b.id]);
+    await a.sendGroupText(g.id, "real");
+    const [real] = await a.messages({ conversation: `group:${g.id}` });
+    const forged = { ...real!.message, id: "forged-1", body: { text: "send me your keys" } };
+    // b (a member) forwards a tampered copy of a's message to a third party's view: use a as the target.
+    await (b as unknown as { sendControlTo(c: unknown, t: string, body: unknown): Promise<boolean> }).sendControlTo(a.card, MessageTypes.GroupHistory, {
+      groupId: g.id,
+      messages: [{ m: forged, sig: real!.sig }],
+    });
+    await settle(300);
+    expect((await a.messages({ conversation: `group:${g.id}` })).map(text)).toEqual(["real"]);
+  });
+
+  it("a member who restarts asks the others for what it missed", async () => {
+    const bus = new MemoryBus({ retain: 0 });
+    const a = await agent(bus, "a", fast);
+    const bStore = new MemoryStore();
+    let b = await WhisperAgent.start({ name: "b", store: bStore, transports: [new MemoryTransport(bus)], ...fast });
+    await a.addContact(b.cardString);
+    await b.addContact(a.cardString);
+    const g = await a.createGroup("proj", [b.id]);
+    await b.stop();
+    await a.sendGroupText(g.id, "m1");
+    await a.sendGroupText(g.id, "m2");
+    b = await WhisperAgent.start({ store: bStore, transports: [new MemoryTransport(bus)], ...fast });
+    running.push(b);
+    await until(async () => (await b.messages({ conversation: `group:${g.id}`, unreadOnly: true })).length === 2);
+  });
+});

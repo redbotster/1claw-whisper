@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   createCard, decodeCard, encodeCard, generateIdentity, newGroupSecret, newMessageId, openDirect, openGroup,
   pad, sealDirect, sealGroup, unpad, groupTopicFor, fromB64u, toB64u, fromUtf8, utf8, canonicalJson,
+  signGroupMessage, verifyGroupMessage, openGroupSigned,
   type WhisperMessage,
 } from "./index.js";
 
@@ -93,4 +94,16 @@ describe("groups", () => {
   it("topic changes per epoch", () => {
     expect(groupTopicFor(key)).not.toBe(groupTopicFor({ ...key, epoch: 4 }));
   });
+
+  it("group signatures verify without the key and catch tampering", () => {
+    const alice = generateIdentity("alice");
+    const key = { groupId: "g1", epoch: 3, secret: newGroupSecret() };
+    const m = { v: 1 as const, id: newMessageId(), ts: Date.now(), from: alice.id, to: { kind: "group" as const, id: "g1", epoch: 3 }, type: "text", body: { text: "hi" } };
+    const sig = signGroupMessage(alice, m);
+    expect(openGroupSigned(key, sealGroup(alice, key, m))?.sig).toBe(sig);
+    expect(verifyGroupMessage(m, sig).id).toBe(m.id);
+    expect(() => verifyGroupMessage({ ...m, body: { text: "forged" } }, sig)).toThrow();
+    expect(() => verifyGroupMessage({ ...m, to: { ...m.to, id: "other" } }, sig)).toThrow();
+  });
 });
+

@@ -17,6 +17,12 @@ export const MessageTypes = {
   GroupState: "sys.group.state",
   GroupLeave: "sys.group.leave",
   GroupRemoved: "sys.group.removed",
+  /** "I'm online": sent to recent contacts on start, so anyone holding something for us (a group key) re-sends it now. */
+  Hello: "sys.hello",
+  /** Member → other members: "I'm back at epoch N; send what I missed since T". */
+  GroupSync: "sys.group.sync",
+  /** Signed group messages forwarded to a member who missed them (late join or offline). */
+  GroupHistory: "sys.group.history",
 } as const;
 
 export const CONTROL_PREFIX = "sys.";
@@ -93,6 +99,28 @@ export interface GroupSnapshot {
   admins: string[];
   createdBy: string;
   createdAt: number;
+  /** How many messages from before a member joined the adding admin shares with them. 0 = none. */
+  history?: number;
+  /** When each member joined (ms). Members are only ever sent history from after this, plus the allowance above. */
+  joinedAt?: Record<string, number>;
+}
+
+export interface GroupSyncBody {
+  groupId: string;
+  /** The epoch the requester holds: an admin re-sends the key if it is stale. */
+  epoch: number;
+  /** Send messages newer than this (ms). */
+  since: number;
+}
+
+export interface SignedGroupMessage {
+  m: unknown;
+  sig: string;
+}
+
+export interface GroupHistoryBody {
+  groupId: string;
+  messages: SignedGroupMessage[];
 }
 
 export interface GroupRefBody {
