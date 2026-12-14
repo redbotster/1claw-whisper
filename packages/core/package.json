@@ -1,6 +1,7 @@
 {
   "name": "@1claw/whisper-core",
   "version": "0.1.0",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -20,5 +21,10 @@
     "@noble/ciphers": "^2.5.0",
     "@noble/curves": "^2.5.0",
     "@noble/hashes": "^2.5.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/redbotster/1claw-whisper.git",
+    "directory": "packages/core"
   }
 }

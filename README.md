@@ -236,3 +236,10 @@ instructions tell the model to treat them as third-party content.
 - **Plugins:** `{ name, setup, inbound, outbound, teardown }`. An inbound hook can drop or rewrite
   messages; an outbound hook can tag or block them.
 - **Message types:** use any namespaced type, and dispatch on `message.type` in a plugin or handler.
+
+## License
+
+[PolyForm Noncommercial License 1.0.0](LICENSE). You may use, modify and share Whisper for any
+**noncommercial** purpose: personal projects, research, hobby work, and use by charities, schools,
+public research and government organizations. **Commercial use requires a separate license** from
+the copyright holder. This is a source-available license, not an OSI open-source license. See [NOTICE](NOTICE).

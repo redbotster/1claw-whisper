@@ -1,6 +1,7 @@
 {
   "name": "@1claw/whisper-transport-waku",
   "version": "0.1.0",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -19,5 +20,10 @@
   "dependencies": {
     "@1claw/whisper-core": "workspace:*",
     "@waku/sdk": "^0.0.36"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/redbotster/1claw-whisper.git",
+    "directory": "packages/transport-waku"
   }
 }

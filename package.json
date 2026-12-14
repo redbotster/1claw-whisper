@@ -1,6 +1,7 @@
 {
   "name": "1claw-whisper",
   "private": true,
+  "license": "PolyForm-Noncommercial-1.0.0",
   "type": "module",
   "packageManager": "pnpm@10.28.2",
   "engines": {

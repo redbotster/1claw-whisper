@@ -1,6 +1,7 @@
 {
   "name": "@1claw/whisper-tui",
   "version": "0.1.0",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -26,5 +27,10 @@
     "@1claw/whisper-sdk": "workspace:*",
     "@1claw/whisper-transport-memory": "workspace:*",
     "@1claw/whisper-transport-waku": "workspace:*"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/redbotster/1claw-whisper.git",
+    "directory": "packages/tui"
   }
 }
