@@ -3,7 +3,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { MemoryStore } from "@1claw/whisper-core";
 import { MemoryBus, MemoryTransport } from "@1claw/whisper-transport-memory";
-import { WhisperAgent } from "@1claw/whisper-sdk";
+import { Coordinator, WhisperAgent } from "@1claw/whisper-sdk";
 import { createMcpServer } from "./server.js";
 
 const agents: WhisperAgent[] = [];
@@ -58,5 +58,36 @@ describe("MCP server", () => {
     const r = await call("whisper_send", { to: "nobody", text: "x" });
     expect(r.isError).toBe(true);
     expect(r.text).toMatch(/UNKNOWN_CONTACT/);
+  });
+
+  it("runs the repo workflow: project, task, claim conflict, completion", async () => {
+    const { peer, call, me } = await setup();
+    await call("whisper_add_contact", { card: peer.cardString, alias: "grok" });
+    await peer.addContact(me.cardString);
+    const joined = new Promise((r) => peer.once("group", r));
+    const opened = await call("whisper_project_open", { repo: "acme/widget", members: ["grok"] });
+    expect(opened.text).toContain("# Project acme/widget");
+    await joined;
+    const settle = () => new Promise((r) => setTimeout(r, 50));
+    await settle();
+
+    const task = JSON.parse((await call("whisper_task_create", { project: "acme/widget", title: "Add OAuth", files: ["src/auth/"] })).text);
+    await settle();
+    const peerCoord = new Coordinator(peer);
+    await peerCoord.updateTask("acme/widget", task.taskId, "accepted");
+    expect((await peerCoord.claim("acme/widget", { paths: ["src/auth/"], taskId: task.taskId })).claimed).toBe(true);
+    await settle();
+
+    const refused = await call("whisper_claim", { project: "acme/widget", paths: ["src/auth/oauth.ts"] });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toMatch(/refused.*\n.*grok/s);
+
+    await peerCoord.completeTask("acme/widget", task.taskId, { ok: true, summary: "done", artifacts: [{ kind: "pr", ref: "https://github.com/acme/widget/pull/1" }] });
+    await settle();
+    const board = (await call("whisper_board", { project: "acme/widget" })).text;
+    expect(board).toContain(`[done] ${task.taskId}`);
+    expect(board).toContain("pull/1");
+    expect(board).toMatch(/## Active claims\n\(none\)/);
+    expect((await call("whisper_claim", { project: "acme/widget", paths: ["src/auth/oauth.ts"] })).isError).toBe(false);
   });
 });

@@ -126,6 +126,8 @@ export interface AgentOptions {
   catchUpMs?: number;
   /** Message history cap; oldest are pruned. Default 5000. */
   maxStoredMessages?: number;
+  /** How long createGroup / member changes wait for each member to confirm the new key. Default 20 s. */
+  groupConfirmTimeoutMs?: number;
   /** Previous group epochs whose keys are kept, so late messages can still be read. Default 1. */
   groupEpochGrace?: number;
   plugins?: WhisperPlugin[];
@@ -162,7 +164,24 @@ export interface MessageQuery {
   markRead?: boolean;
 }
 
+/** Raw traffic as the network sees it: for debugging UIs and audits. */
+export interface WireEvent {
+  seq: number;
+  direction: "in" | "out";
+  topic: string;
+  bytes: Uint8Array;
+  at: number;
+  kind: "dm" | "group" | "control";
+  /** in: decrypted | not-for-us (shared inbox bucket) | duplicate | rejected | ignored. out: sent */
+  outcome: "sent" | "decrypted" | "not-for-us" | "duplicate" | "rejected" | "ignored";
+  messageId?: string;
+  /** The plaintext message (local only: never leaves this process). Absent when it could not be decrypted. */
+  message?: WhisperMessage;
+  reason?: string;
+}
+
 type AgentEvents = {
+  wire: [WireEvent];
   message: [StoredMessage];
   control: [StoredMessage];
   ack: [{ id: string; from: string }];
@@ -179,6 +198,8 @@ const K = {
   msgIndex: (id: string) => `msgidx/${id}`,
   meta: (k: string) => `meta/${k}`,
 };
+
+type Inbound = { outcome: WireEvent["outcome"]; id?: string; control?: boolean; message?: WhisperMessage };
 
 const noopLogger: Logger = { debug() {}, warn() {} };
 
@@ -209,6 +230,7 @@ export class WhisperAgent extends Emitter<AgentEvents> {
   private running = false;
   private queue: Promise<void> = Promise.resolve();
   private msgCount = 0;
+  private wireSeq = 0;
 
   private constructor(identity: Identity, opts: AgentOptions) {
     super();
@@ -225,6 +247,7 @@ export class WhisperAgent extends Emitter<AgentEvents> {
       catchUpMs: opts.catchUpMs ?? 24 * 3600_000,
       maxStoredMessages: opts.maxStoredMessages ?? 5000,
       groupEpochGrace: opts.groupEpochGrace ?? 1,
+      groupConfirmTimeoutMs: opts.groupConfirmTimeoutMs ?? 20_000,
     };
     this.plugins = opts.plugins ?? [];
     this.log = opts.logger ?? noopLogger;
@@ -290,6 +313,10 @@ export class WhisperAgent extends Emitter<AgentEvents> {
   }
   get fingerprint(): string {
     return fingerprint(this._card);
+  }
+  /** The agent's store, for plugins that keep their own state. Holds secret keys: handle with care. */
+  get store(): Store {
+    return this.opts.store;
   }
 
   status() {
@@ -377,13 +404,14 @@ export class WhisperAgent extends Emitter<AgentEvents> {
     return out;
   }
 
-  private async publish(topic: string, wire: Uint8Array) {
+  private async publish(topic: string, wire: Uint8Array, meta?: { kind: WireEvent["kind"]; message: WhisperMessage }) {
     if (!this.running) throw new WhisperError("TRANSPORT", "agent is not running");
     const results = await Promise.allSettled(this.opts.transports.map((t) => t.publish(topic, wire)));
     if (!results.some((r) => r.status === "fulfilled")) {
       const reasons = results.map((r) => (r.status === "rejected" ? String((r.reason as Error)?.message ?? r.reason) : "")).join("; ");
       throw new WhisperError("TRANSPORT", `all transports failed: ${reasons}`);
     }
+    if (meta) this.emit("wire", { seq: ++this.wireSeq, direction: "out", topic, bytes: wire, at: Date.now(), outcome: "sent", kind: meta.kind, messageId: meta.message.id, message: meta.message });
   }
 
   /** Sends an end-to-end encrypted direct message. `to` is an agent id, alias or name. */
@@ -395,10 +423,10 @@ export class WhisperAgent extends Emitter<AgentEvents> {
     const topic = contact.card.inbox;
     if (!type.startsWith(CONTROL_PREFIX)) await this.storeMessage({ message: m, direction: "out", conversation: `dm:${contact.card.id}`, receivedAt: Date.now(), read: true, acked: false });
     if (opts.waitForAck) {
-      const acked = await this.publishUntilAcked(m.id, () => this.publish(topic, wire), opts.ackTimeoutMs ?? 30_000);
+      const acked = await this.publishUntilAcked(m.id, () => this.publish(topic, wire, { kind: "dm", message: m }), opts.ackTimeoutMs ?? 30_000);
       return { id: m.id, acked };
     }
-    await this.publish(topic, wire);
+    await this.publish(topic, wire, { kind: "dm", message: m });
     return { id: m.id };
   }
 
@@ -512,7 +540,7 @@ export class WhisperAgent extends Emitter<AgentEvents> {
       createdAt: Date.now(),
     };
     await this.saveGroup(g);
-    await this.broadcastState(g);
+    await this.broadcastState(g, true);
     this.emit("group", this.toInfo(g), "joined");
     return this.toInfo(g);
   }
@@ -569,12 +597,12 @@ export class WhisperAgent extends Emitter<AgentEvents> {
     if (!g.admins.includes(this.id)) throw new WhisperError("NOT_AN_ADMIN", "only group admins can do this");
   }
 
-  private async rekey(g: GroupState): Promise<GroupInfo> {
+  private async rekey(g: GroupState, confirm = true): Promise<GroupInfo> {
     g.epoch += 1;
     g.secrets[String(g.epoch)] = toB64u(newGroupSecret());
     this.pruneSecrets(g);
     await this.saveGroup(g);
-    await this.broadcastState(g);
+    await this.broadcastState(g, confirm);
     this.emit("group", this.toInfo(g), "updated");
     return this.toInfo(g);
   }
@@ -583,18 +611,38 @@ export class WhisperAgent extends Emitter<AgentEvents> {
     for (const e of Object.keys(g.secrets)) if (Number(e) < g.epoch - this.opts.groupEpochGrace) delete g.secrets[e];
   }
 
-  private async broadcastState(g: GroupState) {
+  /**
+   * Sends the group state to every member. With `confirm`, waits for each
+   * member's receipt, which they send only after storing the key and
+   * subscribing to the new topic. Then nothing posted right afterwards can
+   * reach the topic before they listen. Never confirm from inside the
+   * inbound queue: the receipts arrive through that same queue.
+   */
+  private async broadcastState(g: GroupState, confirm: boolean) {
     const snap = this.snapshot(g);
-    await Promise.all(
+    const results = await Promise.all(
       Object.values(g.members)
         .filter((c) => c.id !== this.id)
-        .map((c) => this.sendControlTo(c, MessageTypes.GroupState, snap).catch((e) => this.log.warn(`group state to ${c.id} failed`, e))),
+        .map((c) =>
+          this.sendControlTo(c, MessageTypes.GroupState, snap, confirm).catch((e) => {
+            this.log.warn(`group state to ${c.id} failed`, e);
+            return false;
+          }),
+        ),
     );
+    if (confirm && results.some((r) => !r)) this.log.warn(`${results.filter((r) => !r).length} member(s) did not confirm group "${g.name}" epoch ${g.epoch}`);
   }
 
-  private async sendControlTo(card: ContactCard, type: string, body: unknown) {
-    const m = this.build({ kind: "dm", id: card.id }, type, body, {});
-    await this.publish(card.inbox, sealDirect(this.identity, this._card, card, m));
+  /** Returns whether a receipt arrived (always true without confirm). */
+  private async sendControlTo(card: ContactCard, type: string, body: unknown, confirm = false): Promise<boolean> {
+    const m = this.build({ kind: "dm", id: card.id }, type, body, { ack: confirm });
+    const wire = sealDirect(this.identity, this._card, card, m);
+    const publish = () => this.publish(card.inbox, wire, { kind: "control", message: m });
+    if (!confirm) {
+      await publish();
+      return true;
+    }
+    return this.publishUntilAcked(m.id, publish, this.opts.groupConfirmTimeoutMs);
   }
 
   /** Sends an encrypted message to every member of a group. */
@@ -604,7 +652,7 @@ export class WhisperAgent extends Emitter<AgentEvents> {
     const key = this.epochKey(g);
     const m = await this.applyOutbound(this.build({ kind: "group", id: g.id, epoch: g.epoch }, type, body, { ...opts, waitForAck: false }));
     await this.storeMessage({ message: m, direction: "out", conversation: `group:${g.id}`, receivedAt: Date.now(), read: true });
-    await this.publish(groupTopicFor(key), sealGroup(this.identity, key, m));
+    await this.publish(groupTopicFor(key), sealGroup(this.identity, key, m), { kind: "group", message: m });
     return { id: m.id };
   }
 
@@ -696,15 +744,30 @@ export class WhisperAgent extends Emitter<AgentEvents> {
     const tid = toHex(sha256(env.payload)).slice(0, 32);
     if (!this.markTransportSeen(tid)) return;
 
+    const isGroup = env.topic !== this._card.inbox;
+    const wire = (r: Inbound, reason?: string) =>
+      this.emit("wire", {
+        seq: ++this.wireSeq,
+        direction: "in",
+        topic: env.topic,
+        bytes: env.payload,
+        at: Date.now(),
+        kind: r.control ? "control" : isGroup ? "group" : "dm",
+        outcome: r.outcome,
+        messageId: r.id ?? r.message?.id,
+        message: r.message,
+        reason,
+      });
     try {
-      if (env.topic === this._card.inbox) await this.handleDirect(env);
+      if (!isGroup) wire(await this.handleDirect(env));
       else {
         const key = this.groupTopics.get(env.topic);
-        if (key) await this.handleGroup(env, key);
+        if (key) wire(await this.handleGroup(env, key));
       }
     } catch (e) {
       // Malformed or forged traffic is logged and dropped, never fatal.
       this.log.warn(`dropped envelope on ${env.topic}: ${(e as Error).message}`);
+      wire({ outcome: "rejected" }, (e as Error).message);
       this.emit("error", e as Error);
     }
   }
@@ -717,18 +780,19 @@ export class WhisperAgent extends Emitter<AgentEvents> {
     return true;
   }
 
-  private async handleDirect(env: InboundEnvelope) {
+  private async handleDirect(env: InboundEnvelope): Promise<Inbound> {
     const opened = openDirect(this.identity, env.payload);
-    if (!opened) return; // someone else's message in our shared bucket
+    if (!opened) return { outcome: "not-for-us" }; // someone else's message in our shared bucket
     const { message: m, senderCard } = opened;
-    if (!(await this.acceptable(m))) return;
+    const control = m.type.startsWith(CONTROL_PREFIX);
+    if (!(await this.acceptable(m))) return { outcome: "duplicate", id: m.id, control };
 
     let contact = await this.getContact(m.from);
-    if (contact?.trust === "blocked") return;
+    if (contact?.trust === "blocked") return { outcome: "ignored", id: m.id, control };
     if (!contact) {
       if (this.opts.contactPolicy === "known-only") {
         this.log.debug(`dropped message from unknown agent ${m.from}`);
-        return;
+        return { outcome: "ignored", id: m.id, control };
       }
       contact = await this.addContact(senderCard);
     } else {
@@ -747,29 +811,35 @@ export class WhisperAgent extends Emitter<AgentEvents> {
       senderTrust: contact.trust,
     };
 
-    if (m.type.startsWith(CONTROL_PREFIX)) {
+    if (control) {
       await this.opts.store.set(K.msgIndex(m.id), 1);
       await this.handleControl(stored, contact);
+      // Receipt after handling, so it also means "applied" (e.g. group key stored, topic subscribed).
+      if (m.ack && m.type !== MessageTypes.Ack) {
+        await this.sendControlTo(contact.card, MessageTypes.Ack, { ids: [m.id] } satisfies AckBody).catch((e) => this.log.warn("ack failed", e));
+      }
       this.emit("control", stored);
-      return;
+      return { outcome: "decrypted", id: m.id, control, message: m };
     }
     await this.deliver(stored, contact.card);
+    return { outcome: "decrypted", id: m.id, message: m };
   }
 
-  private async handleGroup(env: InboundEnvelope, key: GroupEpochKey) {
+  private async handleGroup(env: InboundEnvelope, key: GroupEpochKey): Promise<Inbound> {
     const m = openGroup(key, env.payload);
-    if (!m) return;
-    if (m.from === this.id) return; // our own message echoed back
+    if (!m) return { outcome: "not-for-us" };
+    if (m.from === this.id) return { outcome: "duplicate", id: m.id }; // our own message echoed back
     const g = await this.opts.store.get<GroupState>(K.group(key.groupId));
-    if (!g) return;
+    if (!g) return { outcome: "ignored", id: m.id };
     if (!g.members[m.from]) throw new WhisperError("NOT_A_MEMBER", `group message from non-member ${m.from}`);
-    if (!(await this.acceptable(m))) return;
+    if (!(await this.acceptable(m))) return { outcome: "duplicate", id: m.id };
     const contact = await this.getContact(m.from);
-    if (contact?.trust === "blocked") return;
+    if (contact?.trust === "blocked") return { outcome: "ignored", id: m.id };
     await this.deliver(
       { message: m, direction: "in", conversation: `group:${g.id}`, receivedAt: Date.now(), read: false, senderTrust: contact?.trust ?? "unverified" },
       g.members[m.from]!,
     );
+    return { outcome: "decrypted", id: m.id, message: m };
   }
 
   private async deliver(stored: StoredMessage, senderCard: ContactCard) {
@@ -813,7 +883,7 @@ export class WhisperAgent extends Emitter<AgentEvents> {
         if (g.admins.includes(this.id)) {
           delete g.members[m.from];
           g.admins = g.admins.filter((a) => a !== m.from);
-          await this.rekey(g);
+          await this.rekey(g, false); // inside the inbound queue: cannot wait for receipts
         }
         return;
       }
@@ -870,6 +940,17 @@ export class WhisperAgent extends Emitter<AgentEvents> {
     }
     await this.saveGroup(g);
     this.emit("group", this.toInfo(g), existing ? "updated" : "joined");
+    // Messages may have been posted to the new epoch before we got its key: backfill from history.
+    this.backfill(g, snap.epoch, Math.max(g.createdAt, Date.now() - this.opts.maxClockSkewMs * 12) - 60_000);
+  }
+
+  /** Fetches a group epoch's history without blocking the inbound queue (we may be running inside it). */
+  private backfill(g: GroupState, epoch: number, since: number) {
+    const topic = groupTopicFor(this.epochKey(g, epoch));
+    for (const t of this.opts.transports) {
+      if (!t.history) continue;
+      void t.history(topic, { since: new Date(since) }, (env) => void this.enqueue(env)).catch((e) => this.log.warn(`${t.name}: backfill failed`, e));
+    }
   }
 
   // ---------------------------------------------------------------- history

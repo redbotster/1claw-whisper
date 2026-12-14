@@ -12,6 +12,7 @@ export default defineConfig({
       "@1claw/whisper-sdk": pkg("sdk"),
       "@1claw/whisper-api": pkg("api"),
       "@1claw/whisper-mcp": pkg("mcp"),
+      "@1claw/whisper-tui": pkg("tui"),
     },
   },
   test: { include: ["packages/*/src/**/*.test.ts", "test/**/*.test.ts"], testTimeout: 15000 },

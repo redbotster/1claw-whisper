@@ -3,7 +3,7 @@
  *   pnpm tsx examples/waku-smoke.ts
  */
 import { MemoryStore } from "@1claw/whisper-core";
-import { WhisperAgent } from "@1claw/whisper-sdk";
+import { Coordinator, WhisperAgent } from "@1claw/whisper-sdk";
 import { WakuTransport } from "@1claw/whisper-transport-waku";
 
 const t0 = Date.now();
@@ -31,6 +31,22 @@ const gm = new Promise<unknown>((r) => bob.once("message", (m) => r(m.message.bo
 const gAt = Date.now();
 await alice.sendGroupText(g.id, "group hello");
 lap(`group message: ${JSON.stringify(await gm)} in ${Date.now() - gAt} ms`);
+
+// Repo coordination: project info is posted the instant the group exists, before bob has the key.
+const joinedP = new Promise((r) => bob.once("group", r));
+const pAt = Date.now();
+await new Coordinator(alice).openProject({ repo: "acme/widget", members: [bob.id] });
+await joinedP;
+let repo: string | undefined;
+for (let i = 0; i < 30 && !repo; i++) {
+  repo = (await new Coordinator(bob).board("acme/widget").catch(() => undefined))?.project?.repo;
+  if (!repo) await new Promise((r) => setTimeout(r, 500));
+}
+lap(`bob's board sees project ${repo ?? "NOTHING (backfill failed)"} after ${Date.now() - pAt} ms`);
+const claim = await new Coordinator(bob).claim("acme/widget", { paths: ["src/auth/"] });
+await new Promise((r) => setTimeout(r, 3000));
+const aliceView = await new Coordinator(alice).claim("acme/widget", { paths: ["src/auth/login.ts"] });
+lap(`bob claimed src/auth/ (${claim.claimed}); alice's overlapping claim refused: ${!aliceView.claimed}`);
 
 await Promise.all([alice.stop(), bob.stop()]);
 lap("done");

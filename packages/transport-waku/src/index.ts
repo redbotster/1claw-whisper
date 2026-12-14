@@ -8,10 +8,32 @@ import {
 } from "@waku/sdk";
 import { contentTopic, WhisperError, type EnvelopeHandler, type HistoryQuery, type Transport, type TransportStatus, type Unsubscribe } from "@1claw/whisper-core";
 
+/**
+ * Known-good network presets. The SDK's built-in default bootstrap list
+ * (status.im "sandbox"/"test" fleets) has been decommissioned, so we dial
+ * live fleet nodes directly.
+ */
+export const WAKU_PRESETS = {
+  /** Status production fleet: cluster 16, static sharding. Public infrastructure run by Status/Logos. */
+  "status-prod": {
+    clusterId: 16,
+    shardId: 64,
+    peers: ["boot-01.do-ams3", "boot-01.gc-us-central1-a", "boot-01.ac-cn-hongkong-c"].map(
+      (h) => `/dns4/${h}.status.prod.status.im/tcp/443/wss`,
+    ),
+  },
+} as const;
+export type WakuPreset = keyof typeof WAKU_PRESETS;
+
 export interface WakuTransportOptions {
+  /** Network preset. Default "status-prod". Explicit clusterId/shardId/peers override it. */
+  preset?: WakuPreset | "none";
+  clusterId?: number;
+  /** Static shard to publish and subscribe on. */
+  shardId?: number;
   /** Passed through to `createLightNode`. Defaults to the public Waku network with default bootstrap. */
   node?: CreateNodeOptions;
-  /** Multiaddrs to dial directly, e.g. a self-hosted nwaku node. */
+  /** Multiaddrs to dial directly, e.g. a self-hosted nwaku node. Replaces the preset's peers. */
   peers?: string[];
   /** How long to wait for LightPush + Filter peers on start. Default 20s. */
   connectTimeoutMs?: number;
@@ -33,8 +55,15 @@ export class WakuTransport implements Transport {
   private readonly topicFn: (t: string) => string;
   private readonly decoders = new Map<string, IDecoder<IDecodedMessage>>();
   private readonly handlers = new Map<string, Set<EnvelopeHandler>>();
+  private readonly shardId?: number;
+  private readonly clusterId?: number;
+  private readonly peers: string[];
 
   constructor(private readonly opts: WakuTransportOptions = {}) {
+    const preset = opts.preset === "none" ? undefined : WAKU_PRESETS[opts.preset ?? "status-prod"];
+    this.clusterId = opts.clusterId ?? preset?.clusterId;
+    this.shardId = opts.shardId ?? preset?.shardId;
+    this.peers = opts.peers?.length ? opts.peers : [...(preset?.peers ?? [])];
     this.topicFn = opts.toContentTopic ?? contentTopic;
     this.node = opts.existingNode;
     this.owned = !opts.existingNode;
@@ -46,10 +75,14 @@ export class WakuTransport implements Transport {
 
   async start() {
     if (!this.node) {
-      this.node = await createLightNode({ defaultBootstrap: !this.opts.peers?.length, ...this.opts.node });
+      this.node = await createLightNode({
+        defaultBootstrap: !this.peers.length,
+        ...(this.clusterId !== undefined ? { networkConfig: { clusterId: this.clusterId } } : {}),
+        ...this.opts.node,
+      });
     }
     if (!this.node.isStarted()) await this.node.start();
-    for (const p of this.opts.peers ?? []) await this.node.dial(p).catch(() => undefined);
+    await Promise.all(this.peers.map((p) => this.node!.dial(p).catch(() => undefined)));
     await this.node.waitForPeers([Protocols.LightPush, Protocols.Filter], this.opts.connectTimeoutMs ?? 20_000);
   }
 
@@ -68,7 +101,7 @@ export class WakuTransport implements Transport {
 
   async publish(topic: string, payload: Uint8Array) {
     const node = this.requireNode();
-    const encoder = node.createEncoder({ contentTopic: this.topicFn(topic) });
+    const encoder = node.createEncoder({ contentTopic: this.topicFn(topic), shardId: this.shardId });
     const res = await node.lightPush.send(encoder, { payload, timestamp: new Date() }, { autoRetry: true });
     if (!res.successes?.length) {
       const why = res.failures?.map((f) => String(f.error)).join(", ") || "no peers";
@@ -82,7 +115,7 @@ export class WakuTransport implements Transport {
     if (!set) {
       set = new Set();
       this.handlers.set(topic, set);
-      const decoder = node.createDecoder({ contentTopic: this.topicFn(topic) });
+      const decoder = node.createDecoder({ contentTopic: this.topicFn(topic), shardId: this.shardId });
       this.decoders.set(topic, decoder);
       const handlers = set;
       const ok = await node.filter.subscribe(decoder, (msg) => {
@@ -111,7 +144,7 @@ export class WakuTransport implements Transport {
 
   async history(topic: string, q: HistoryQuery, handler: EnvelopeHandler) {
     const node = this.requireNode();
-    const decoder = node.createDecoder({ contentTopic: this.topicFn(topic) });
+    const decoder = node.createDecoder({ contentTopic: this.topicFn(topic), shardId: this.shardId });
     let n = 0;
     await node.store.queryWithOrderedCallback(
       [decoder],
@@ -125,6 +158,22 @@ export class WakuTransport implements Transport {
 
   status(): TransportStatus {
     if (!this.node) return { connected: false, detail: "not started" };
-    return { connected: this.node.isConnected(), detail: `health=${this.node.health}` };
+    return { connected: String(this.node.health) !== "Unhealthy", detail: `health=${this.node.health} cluster=${this.clusterId ?? "default"} shard=${this.shardId ?? "auto"}` };
   }
+}
+
+/**
+ * Builds a transport from WHISPER_WAKU_PRESET ("status-prod" | "none"),
+ * WHISPER_WAKU_PEERS (comma multiaddrs), WHISPER_WAKU_CLUSTER and WHISPER_WAKU_SHARD.
+ */
+export function wakuFromEnv(env: Record<string, string | undefined> = process.env, extra: WakuTransportOptions = {}): WakuTransport {
+  const num = (v?: string) => (v === undefined || v === "" ? undefined : Number(v));
+  return new WakuTransport({
+    preset: (env.WHISPER_WAKU_PRESET as WakuPreset | "none" | undefined) ?? "status-prod",
+    peers: env.WHISPER_WAKU_PEERS?.split(",").map((s) => s.trim()).filter(Boolean),
+    clusterId: num(env.WHISPER_WAKU_CLUSTER),
+    shardId: num(env.WHISPER_WAKU_SHARD),
+    connectTimeoutMs: 60_000,
+    ...extra,
+  });
 }

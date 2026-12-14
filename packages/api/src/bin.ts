@@ -3,7 +3,7 @@ import { serve } from "@hono/node-server";
 import { randomBytes, toB64u } from "@1claw/whisper-core";
 import { agentFromEnv } from "@1claw/whisper-sdk";
 import { MemoryTransport } from "@1claw/whisper-transport-memory";
-import { WakuTransport } from "@1claw/whisper-transport-waku";
+import { wakuFromEnv } from "@1claw/whisper-transport-waku";
 import { createApi } from "./app.js";
 
 const env = process.env;
@@ -12,7 +12,7 @@ const log = { debug: (m: string) => env.WHISPER_DEBUG && console.error(`[whisper
 const agent = await agentFromEnv({
   logger: log,
   transports: {
-    waku: (e) => new WakuTransport({ peers: e.WHISPER_WAKU_PEERS?.split(",").filter(Boolean) }),
+    waku: (e) => wakuFromEnv(e),
     memory: () => new MemoryTransport(),
   },
 });

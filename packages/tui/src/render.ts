@@ -1,0 +1,203 @@
+import type { WhisperMessage } from "@1claw/whisper-core";
+import type { Board, WireEvent } from "@1claw/whisper-sdk";
+
+// ------------------------------------------------------------------ styled text
+export type Style = "dim" | "bold" | "cyan" | "green" | "yellow" | "red" | "magenta" | "gray" | "inverse" | "blue" | "";
+export type Seg = [string, Style?];
+export type Line = Seg[];
+
+const SGR: Record<Exclude<Style, "">, string> = {
+  dim: "2", bold: "1", cyan: "36", green: "32", yellow: "33", red: "31", magenta: "35", gray: "90", inverse: "7", blue: "34",
+};
+
+/** Truncates or pads a styled line to exactly `width` visible columns. */
+export function fit(line: Line, width: number, ansi = true): string {
+  let out = "";
+  let used = 0;
+  for (const [text, style] of line) {
+    if (used >= width) break;
+    const chars = [...text.replace(/[\r\n\t]/g, " ")];
+    const room = width - used;
+    let piece = chars.length > room ? chars.slice(0, Math.max(0, room - 1)).join("") + "…" : chars.join("");
+    if (room === 1 && chars.length > 1) piece = "…";
+    used += [...piece].length;
+    out += ansi && style ? `\x1b[${SGR[style]}m${piece}\x1b[0m` : piece;
+  }
+  return out + " ".repeat(Math.max(0, width - used));
+}
+
+export function wrap(text: string, width: number, maxLines: number): string[] {
+  const words = text.replace(/\s+/g, " ").trim().split(" ");
+  const lines: string[] = [];
+  let cur = "";
+  for (const w of words) {
+    if (!cur) cur = w;
+    else if ([...cur].length + 1 + [...w].length <= width) cur += ` ${w}`;
+    else {
+      lines.push(cur);
+      cur = w;
+    }
+    if (lines.length === maxLines) break;
+  }
+  if (cur && lines.length < maxLines) lines.push(cur);
+  if (lines.length === maxLines && words.join(" ").length > lines.join(" ").length) {
+    const last = lines[maxLines - 1]!;
+    lines[maxLines - 1] = [...last].length >= width ? [...last].slice(0, width - 1).join("") + "…" : `${last}…`;
+  }
+  return lines.length ? lines : [""];
+}
+
+export const hex = (b: Uint8Array, n: number) =>
+  [...b.subarray(0, n)].map((x) => x.toString(16).padStart(2, "0")).join(" ");
+
+// ------------------------------------------------------------------ describing messages
+export type Names = (id: string) => string;
+
+/** One-line plaintext summary. Never includes key material. */
+export function describe(m: WhisperMessage, names: Names, seqOf: (id: string) => number | undefined): { label: string; text: string } {
+  const b = (m.body ?? {}) as Record<string, unknown>;
+  const s = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
+  switch (m.type) {
+    case "text":
+      return { label: "text", text: s(b.text) };
+    case "task.request":
+      return { label: "task", text: `${s(b.taskId)} "${s(b.title)}"${b.assignee ? ` → ${names(String(b.assignee))}` : ""}` };
+    case "task.update":
+      return { label: "task", text: `${s(b.taskId)} → ${s(b.status)}${b.note ? `: ${s(b.note)}` : ""}` };
+    case "task.result":
+      return { label: "task", text: `${s(b.taskId)} ${b.ok ? "done" : "failed"}: ${s(b.summary)}` };
+    case "work.claim":
+      return { label: "claim", text: `${[...((b.paths as string[]) ?? []), ...(b.branch ? [`branch ${s(b.branch)}`] : [])].join(", ")}` };
+    case "work.release":
+      return { label: "release", text: `${((b.claimIds as string[]) ?? []).length} claim(s)` };
+    case "project.info":
+      return { label: "project", text: s(b.repo) };
+    case "code.patch":
+      return { label: "patch", text: `${s(b.description ?? "")} (${String(b.diff ?? "").split("\n").length} lines)` };
+    case "presence":
+      return { label: "presence", text: `${s(b.status)}${b.activity ? `: ${s(b.activity)}` : ""}` };
+    case "sys.ack": {
+      const ids = (b.ids as string[]) ?? [];
+      return { label: "receipt", text: `delivered: ${ids.map((id) => (seqOf(id) ? `#${seqOf(id)}` : id.slice(0, 6))).join(", ")}` };
+    }
+    case "sys.group.state":
+      return { label: "group key", text: `"${s(b.name)}" epoch ${s(b.epoch)}, ${((b.members as unknown[]) ?? []).length} members (secret hidden)` };
+    case "sys.group.leave":
+      return { label: "group", text: "member left" };
+    case "sys.group.removed":
+      return { label: "group", text: "you were removed" };
+    default:
+      return { label: m.type, text: JSON.stringify(m.body) };
+  }
+}
+
+// ------------------------------------------------------------------ frame
+export interface Row {
+  ev: WireEvent;
+}
+
+export interface FrameState {
+  header: { name: string; id: string; fingerprint: string; transport: string; target: string };
+  rows: WireEvent[];
+  showNoise: boolean;
+  view: "split" | "board";
+  board?: Board;
+  scroll: number;
+  notices: Array<{ text: string; style: Style }>;
+  input: string;
+  names: Names;
+  seqOf: (id: string) => number | undefined;
+  selfId: string;
+}
+
+const topicShort = (t: string) => t.replace(/^group-([0-9a-f]{8}).*/, "group-$1…");
+
+function leftLines(ev: WireEvent, w: number): Line[] {
+  const dir: Seg = ev.direction === "out" ? ["→ OUT", "cyan"] : ["← IN ", ev.outcome === "decrypted" ? "green" : ev.outcome === "rejected" ? "red" : "gray"];
+  const outcome: Seg =
+    ev.outcome === "sent" ? ["sent", "cyan"]
+    : ev.outcome === "decrypted" ? ["decrypted", "green"]
+    : ev.outcome === "not-for-us" ? ["not for us (shared bucket)", "gray"]
+    : ev.outcome === "rejected" ? [`REJECTED ${ev.reason ?? ""}`, "red"]
+    : [ev.outcome, "gray"];
+  const bytesPerLine = Math.max(4, Math.floor((w - 6) / 3));
+  return [
+    [[`#${ev.seq}`.padEnd(5), "bold"], dir, [` ${ev.kind.padEnd(7)} `, ev.kind === "control" ? "magenta" : "yellow"], [`${ev.bytes.length} B `, ""], [`${topicShort(ev.topic)}  `, "gray"], outcome],
+    [["     ", ""], [hex(ev.bytes, bytesPerLine), "dim"]],
+  ];
+}
+
+function rightLines(ev: WireEvent, w: number, st: FrameState): Line[] {
+  if (!ev.message) {
+    return [[[`#${ev.seq}`.padEnd(5), "bold"], ev.outcome === "rejected" ? ["could not verify: dropped", "red"] : ["(cannot decrypt: not addressed to us)", "gray"]]];
+  }
+  const m = ev.message;
+  const who = (id: string) => (id === st.selfId ? "you" : st.names(id));
+  const to = m.to.kind === "dm" ? who(m.to.id) : `#${st.names(`group:${m.to.id}`)}`;
+  const { label, text } = describe(m, st.names, st.seqOf);
+  const body = wrap(text, Math.max(10, w - 5), 2);
+  return [
+    [[`#${ev.seq}`.padEnd(5), "bold"], [who(m.from), m.from === st.selfId ? "cyan" : "green"], [" → ", "gray"], [to, ""], [`  ${label}`, label === "receipt" || label === "group key" ? "magenta" : "yellow"], [`  ${new Date(m.ts).toLocaleTimeString()}`, "gray"]],
+    ...body.map((l): Line => [["     ", ""], [l, ""]]),
+  ];
+}
+
+function boardLines(b: Board | undefined, st: FrameState): Line[] {
+  if (!b) return [[["Board: pick a project with /g <repo> or /project <owner/repo> <member>", "gray"]]];
+  const n = (id?: string) => (id ? (id === st.selfId ? "you" : st.names(id)) : "unassigned");
+  const statusStyle = (s: string): Style => (s === "done" ? "green" : s === "failed" || s === "blocked" ? "red" : s === "open" ? "yellow" : "cyan");
+  const lines: Line[] = [
+    [["PROJECT ", "bold"], [b.project?.repo ?? b.name, "cyan"], [`  ${b.members.map((m) => n(m.id)).join(", ")}`, "gray"]],
+    [["", ""]],
+    [["TASKS", "bold"]],
+    ...(b.tasks.length ? b.tasks.map((t): Line => [[` ${t.status.padEnd(11)} `, statusStyle(t.status)], [`${t.taskId} `, "bold"], [`${t.title} `, ""], [`→ ${n(t.assignee)}`, "gray"]]) : [[[" (none)", "gray"]] as Line]),
+    [["", ""]],
+    [["CLAIMS", "bold"]],
+    ...(b.claims.length ? b.claims.map((c): Line => [[` ${n(c.by).padEnd(10)} `, "yellow"], [[...c.paths, ...(c.branch ? [`branch ${c.branch}`] : [])].join(", "), ""], [c.taskId ? `  (${c.taskId})` : "", "gray"]]) : [[[" (none)", "gray"]] as Line]),
+    ...(b.superseded.length ? [[["", ""]] as Line, [["LOST RACES", "red"]] as Line, ...b.superseded.map((c): Line => [[` ${n(c.by)} ${c.paths.join(", ")} lost to ${c.supersededBy}`, "red"]])] : []),
+    [["", ""]],
+    [["ACTIVITY", "bold"]],
+    ...b.activity.slice(-12).map((a): Line => [[` ${new Date(a.at).toLocaleTimeString()} `, "gray"], [`${n(a.by)}: `, "cyan"], [a.summary, ""]]),
+  ];
+  return lines;
+}
+
+/** Renders a full frame: exactly `rows` lines of `cols` columns. */
+export function renderFrame(st: FrameState, cols: number, rows: number, ansi = true): string[] {
+  const lw = Math.floor((cols - 1) / 2);
+  const rw = cols - 1 - lw;
+  const h = st.header;
+  const out: string[] = [];
+  out.push(fit([[" WHISPER ", "inverse"], [` ${h.name} `, "bold"], [`${h.id.slice(0, 14)}… `, "gray"], [`fp ${h.fingerprint}  `, "gray"], [`${h.transport}  `, "blue"], ["to: ", "gray"], [h.target, "cyan"]], cols, ansi));
+  const leftTitle: Line = [[" ON THE WIRE ", "bold"], ["what Waku nodes relay: ciphertext only", "gray"]];
+  const rightTitle: Line = st.view === "board" ? [[" PROJECT BOARD ", "bold"], ["computed from decrypted group history", "gray"]] : [[" DECRYPTED ", "bold"], ["what only the agents in the conversation see", "gray"]];
+  out.push(fit(leftTitle, lw, ansi) + fit([["│", "gray"]], 1, ansi) + fit(rightTitle, rw, ansi));
+
+  const footer = 3;
+  const bodyH = Math.max(1, rows - out.length - footer);
+  const visible = st.rows.filter((e) => st.showNoise || (e.outcome !== "not-for-us" && e.outcome !== "duplicate"));
+
+  // Build row blocks from the newest backwards until the body is full.
+  const blocks: Array<{ l: Line[]; r: Line[] }> = visible.map((ev) => ({ l: leftLines(ev, lw), r: rightLines(ev, rw, st) }));
+  const bodyLines: Array<[Line, Line]> = [];
+  for (const b of blocks) {
+    const n = Math.max(b.l.length, b.r.length);
+    for (let i = 0; i < n; i++) bodyLines.push([b.l[i] ?? [], b.r[i] ?? []]);
+    bodyLines.push([[["", ""]], [["", ""]]]);
+  }
+  const end = Math.max(0, bodyLines.length - st.scroll);
+  const slice = bodyLines.slice(Math.max(0, end - bodyH), end);
+  const board = st.view === "board" ? boardLines(st.board, st) : undefined;
+  for (let i = 0; i < bodyH; i++) {
+    const pair = slice[i - (bodyH - slice.length)];
+    const left = pair ? pair[0] : i === 0 && !visible.length ? ([["  waiting for traffic…", "gray"]] as Line) : [];
+    const right = board ? (board[i] ?? []) : pair ? pair[1] : [];
+    out.push(fit(left, lw, ansi) + fit([["│", "gray"]], 1, ansi) + fit(right, rw, ansi));
+  }
+
+  const notice = st.notices.at(-1);
+  out.push(fit([["─".repeat(cols), "gray"]], cols, ansi));
+  out.push(fit(notice ? [[` ${notice.text}`, notice.style]] : [[" /help for commands · Tab board/messages · PgUp/PgDn scroll · /raw show all traffic", "gray"]], cols, ansi));
+  out.push(fit([["> ", "bold"], [st.input.length > cols - 3 ? `…${st.input.slice(-(cols - 4))}` : st.input, ""]], cols, ansi));
+  return out;
+}

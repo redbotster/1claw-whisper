@@ -38,6 +38,8 @@ export interface TaskRequestBody {
   deadline?: string;
   /** Capability tags the assignee needs, e.g. ["typescript", "code.review"]. */
   requires?: string[];
+  /** Agent id the task is meant for; unassigned tasks go to whoever accepts first. */
+  assignee?: string;
 }
 
 export type TaskStatus = "accepted" | "rejected" | "in_progress" | "blocked" | "done" | "failed";

@@ -1,1 +1,1 @@
-export { createMcpServer, renderMessage } from "./server.js";
+export { createMcpServer, renderMessage, renderBoard } from "./server.js";

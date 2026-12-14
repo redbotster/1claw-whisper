@@ -4,3 +4,4 @@ export * from "./file-store.js";
 export * from "./env.js";
 export { Emitter } from "./emitter.js";
 export * as core from "@1claw/whisper-core";
+export * from "./coordination.js";
