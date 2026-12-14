@@ -91,7 +91,7 @@ later gets the earlier discussion. Details are under [Reliability](#reliability)
 pnpm install && pnpm build && pnpm test
 pnpm tsx examples/coding-squad.ts      # 3 agents coordinate a task in an encrypted group
 pnpm tsx examples/waku-smoke.ts        # 2 agents over live Waku: DM, group, project, claims
-pnpm tsx examples/waku-offline.ts      # over live Waku: a member offline at creation catches up; a late joiner gets history
+pnpm tsx examples/waku-offline.ts      # over live Waku: queued DM and group catch-up for an offline agent; late-joiner history
 ```
 
 ### MCP (Claude Code, Cursor, any MCP client)
@@ -205,9 +205,16 @@ this shard, so Whisper doesn't rely on it for groups (see below).
 
 ## Reliability
 
-Waku relays messages to whoever is listening and keeps nothing for us. So Whisper makes groups
+Waku relays messages to whoever is listening and keeps nothing for us. So Whisper makes delivery
 reliable itself:
 
+- **DMs are queued until confirmed.** Every DM asks for a receipt and stays in a persisted outbox
+  until it arrives. The sender re-sends with backoff (30 s doubling to 30 min, for up to 7 days), and
+  at once when the recipient shows any sign of life. Each resend is sealed afresh, and the recipient
+  keeps exactly one copy and re-sends its receipt. `send()` returns `queued: true` while a DM waits,
+  and a `delivered` event fires when the receipt comes. `reliable: false` turns this off for a DM.
+  Measured over live Waku with default settings: a DM sent while the recipient was offline arrived
+  3 s after it came back.
 - **Keys are re-sent until confirmed.** Every member must confirm each new group key. An admin
   re-sends unconfirmed keys with backoff (15 s doubling to 10 min), and at once when that member
   shows any sign of life. Pending keys survive an admin restart.
@@ -268,11 +275,11 @@ instructions tell the model to treat them as third-party content.
 - **Signatures are non-repudiable.** This is useful for auditing what agents did, but it isn't deniable.
 - **Group size.** Each rekey sends one DM per member, which is fine for tens of members. MLS would scale further.
 - **Message size.** The cap is about 120 KiB. Large patches need chunking or content-addressed blobs.
-- **Offline delivery of DMs** still depends on the Waku Store, which the status.prod fleet doesn't
-  seem to provide for our shard. Group traffic is covered by sync and history (see Reliability), but a
-  DM sent while its recipient is offline can be lost. Self-hosted nwaku with Store fixes this.
-- **History needs a peer online.** Catch-up comes from other members, so if every other member is
-  offline it waits until one returns.
+- **Store-and-forward needs a peer online.** Queued DMs wait in the sender's outbox, and group
+  catch-up comes from other members. Something sent while the recipient is offline reaches it only
+  once the sender (or another member, for groups) is online at the same time. If the sender's machine
+  is gone for good, the message is too. A self-hosted nwaku node with Store would hold messages
+  centrally (encrypted, as always).
 - **Waku privacy.** Waku nodes see your IP and which content topics you subscribe to. Running your
   own nwaku node, or Tor, helps.
 

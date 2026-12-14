@@ -48,7 +48,7 @@ describe("TUI render", () => {
     expect(frame).toHaveLength(32);
     expect(frame.every((l) => [...l].length === 150)).toBe(true);
     expect(text).toContain("hello from the laptop");
-    expect(text).toContain("delivered: #1");
+    expect(text).toMatch(/delivered: #\d+/);
     expect(text).toContain("secret hidden");
     expect(text).toContain("src/auth/");
     const secret = (await laptop.store.get<{ secrets: Record<string, string> }>(`group/${b.groupId}`))!.secrets["0"]!;

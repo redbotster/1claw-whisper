@@ -1,5 +1,6 @@
 /**
  * The offline cases over the public Waku network, which keeps no history for us:
+ *  0. alice DMs bob while he is offline: the DM is queued and delivered when he is back.
  *  1. bob is offline when alice creates a project and posts to it: when bob comes back he gets
  *     the key (redelivery) and the messages he missed (forwarded, signature-checked history).
  *  2. carol joins later and gets the earlier discussion.
@@ -30,13 +31,21 @@ for (const [x, y] of [[alice, bob0], [bob0, alice], [alice, carol], [carol, alic
 lap("all connected; bob goes offline");
 await bob0.stop();
 
+const dm = await alice.sendText(bob0.id, "DM while you were out", { waitForAck: true, ackTimeoutMs: 4000 });
+lap(`alice DMed offline bob: acked=${dm.acked ?? false} queued=${dm.queued ?? false}`);
+const delivered = new Promise<{ afterMs: number; attempts: number }>((r) => alice.once("delivered", r));
+
 const g = await alice.createGroup("acme/app", [bob0.id]);
 await alice.sendGroupText(g.id, "board is up: T-1 is yours, bob");
 await alice.sendGroupText(g.id, "ping me when the PR is open");
 lap("alice created the project and posted twice while bob was offline (key not confirmed)");
 
 const bob = await mk("bob", bobStore);
+const backAt = Date.now();
 lap("bob is back");
+await until("bob got the DM sent while he was offline", async () => (await bob.messages({ conversation: `dm:${alice.id}` })).length === 1);
+const d = await delivered;
+lap(`alice saw the receipt: ${((Date.now() - backAt) / 1000).toFixed(1)} s after bob came back (${d.attempts} resend(s), ${(d.afterMs / 1000).toFixed(0)} s after sending)`);
 await until("bob has the project key", async () => (await bob.groups()).length === 1);
 await until("bob has both messages he missed", async () => (await bob.messages({ conversation: `group:${g.id}` })).length === 2);
 console.log("   ", (await bob.messages({ conversation: `group:${g.id}` })).map((s) => `${text(s)} [via ${s.via === alice.id ? "alice" : s.via}, unread=${!s.read}]`));

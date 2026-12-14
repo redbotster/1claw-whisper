@@ -168,6 +168,8 @@ export interface AgentOptions {
    * (then newcomers see only what is sent after they join). Set per group with createGroup's `history`.
    */
   groupHistory?: number;
+  /** How long unconfirmed DMs stay in the outbox and keep being re-sent. Default 7 days. */
+  dmRetryWindowMs?: number;
   /** First retry delay for group keys a member has not confirmed; doubles up to 10 min. Default 15 s. */
   groupRedeliverMs?: number;
   /**
@@ -183,8 +185,13 @@ export interface AgentOptions {
 export interface SendOptions {
   thread?: string;
   replyTo?: string;
-  /** Request a delivery receipt. */
+  /** Request a delivery receipt. DMs request one by default (see `reliable`). */
   ack?: boolean;
+  /**
+   * DMs only. Keep the message in the outbox and re-send it until the recipient's receipt arrives:
+   * with backoff, and at once when they come back online. Default true; false = fire and forget.
+   */
+  reliable?: boolean;
   /** Wait for the receipt; resend with backoff until it arrives or the timeout passes. Implies ack. */
   waitForAck?: boolean;
   ackTimeoutMs?: number;
@@ -196,6 +203,19 @@ export interface SendResult {
   id: string;
   /** Only set when waitForAck was requested. */
   acked?: boolean;
+  /** Not confirmed yet, but in the outbox: it will be re-sent until the recipient confirms it. */
+  queued?: boolean;
+}
+
+/** An outbound DM awaiting its receipt. */
+interface OutboxEntry {
+  msgId: string;
+  to: string;
+  attempts: number;
+  nextAt: number;
+  firstAt: number;
+  /** Last resend (0 = only the original send), to avoid flooding when several signs of life arrive at once. */
+  lastSentAt: number;
 }
 
 export interface MessageQuery {
@@ -233,6 +253,8 @@ type AgentEvents = {
   ack: [{ id: string; from: string }];
   contact: [Contact];
   group: [GroupInfo, "joined" | "updated" | "left" | "removed"];
+  /** A queued DM was confirmed by its recipient (possibly long after it was sent). */
+  delivered: [{ id: string; to: string; afterMs: number; attempts: number }];
   /** Forwarded group history was stored. */
   history: [{ groupId: string; from: string; added: number }];
   error: [WhisperError | Error];
@@ -245,6 +267,7 @@ const K = {
   msg: (ts: number, id: string) => `msg/${String(ts).padStart(15, "0")}-${id}`,
   msgIndex: (id: string) => `msgidx/${id}`,
   pending: (groupId: string) => `gpending/${groupId}`,
+  outbox: (msgId: string) => `outbox/${msgId}`,
   meta: (k: string) => `meta/${k}`,
 };
 
@@ -284,6 +307,7 @@ export class WhisperAgent extends Emitter<AgentEvents> {
   /** "<groupId>/<agentId>" -> last time we answered their sync request */
   private readonly syncAnswered = new Map<string, number>();
   private pendingLock: Promise<unknown> = Promise.resolve();
+  private flushing = false;
 
   private constructor(identity: Identity, opts: AgentOptions) {
     super();
@@ -304,6 +328,7 @@ export class WhisperAgent extends Emitter<AgentEvents> {
       groupHistory: opts.groupHistory ?? 200,
       groupRedeliverMs: opts.groupRedeliverMs ?? 15_000,
       announceOnStart: opts.announceOnStart ?? true,
+      dmRetryWindowMs: opts.dmRetryWindowMs ?? 7 * 86400_000,
     };
     this.plugins = opts.plugins ?? [];
     this.log = opts.logger ?? noopLogger;
@@ -345,13 +370,18 @@ export class WhisperAgent extends Emitter<AgentEvents> {
     // Most transports keep no history for us, so ask the other members for what we missed while offline,
     // and keep re-sending group keys that members have not confirmed.
     // Give push-style transports a moment to activate subscriptions, or the replies are lost.
+    const startedAt = Date.now();
     const settleMs = this.opts.transports.some((t) => t.name !== "memory") ? 2500 : 0;
     setTimeout(() => {
       if (!this.running) return;
       void this.syncGroups(lastOnline).catch((e) => this.log.warn("group sync failed", e));
       if (this.opts.announceOnStart) void this.announce().catch((e) => this.log.warn("announce failed", e));
+      void this.flushOutbox(true, undefined, startedAt).catch((e) => this.log.warn("outbox flush failed", e)); // left over from before this start
     }, settleMs).unref?.();
-    this.redeliverTimer = setInterval(() => void this.redeliverKeys().catch((e) => this.log.warn("key redelivery failed", e)), Math.max(1000, Math.floor(this.opts.groupRedeliverMs / 3)));
+    this.redeliverTimer = setInterval(() => {
+      void this.redeliverKeys().catch((e) => this.log.warn("key redelivery failed", e));
+      void this.flushOutbox().catch((e) => this.log.warn("outbox flush failed", e));
+    }, Math.max(1000, Math.floor(this.opts.groupRedeliverMs / 3)));
     this.redeliverTimer.unref?.();
     void this.redeliverKeys(true).catch(() => {});
   }
@@ -488,18 +518,24 @@ export class WhisperAgent extends Emitter<AgentEvents> {
   async send<B = unknown>(to: string, type: string, body: B, opts: SendOptions = {}): Promise<SendResult> {
     const contact = await this.resolveContact(to);
     if (contact.trust === "blocked") throw new WhisperError("UNKNOWN_CONTACT", "contact is blocked");
-    const m = await this.applyOutbound(this.build({ kind: "dm", id: contact.card.id }, type, body, opts));
+    const reliable = opts.reliable ?? !type.startsWith(CONTROL_PREFIX);
+    const m = await this.applyOutbound(this.build({ kind: "dm", id: contact.card.id }, type, body, { ...opts, ack: opts.ack ?? reliable }));
     // Seal per attempt: a fresh ephemeral key per resend, so retries are not dropped as byte-identical
     // duplicates, and an observer cannot link a retry to the original.
     const seal = () => sealDirect(this.identity, this._card, contact.card, m);
     const topic = contact.card.inbox;
     if (!type.startsWith(CONTROL_PREFIX)) await this.storeMessage({ message: m, direction: "out", conversation: `dm:${contact.card.id}`, receivedAt: Date.now(), read: true, acked: false });
+    if (reliable && m.ack) {
+      const now = Date.now();
+      await this.opts.store.set(K.outbox(m.id), { msgId: m.id, to: contact.card.id, attempts: 0, nextAt: now + this.opts.groupRedeliverMs * 2, firstAt: now, lastSentAt: 0 } satisfies OutboxEntry);
+    }
+    const queued = async (acked?: boolean) => (reliable && m.ack && !acked && (await this.opts.store.get(K.outbox(m.id))) ? true : undefined);
     if (opts.waitForAck) {
       const acked = await this.publishUntilAcked(m.id, () => this.publish(topic, seal(), { kind: "dm", message: m }), opts.ackTimeoutMs ?? 30_000);
-      return { id: m.id, acked };
+      return { id: m.id, acked, queued: await queued(acked) };
     }
     await this.publish(topic, seal(), { kind: "dm", message: m });
-    return { id: m.id };
+    return { id: m.id, queued: await queued() };
   }
 
   /** Convenience for plain text. */
@@ -825,6 +861,49 @@ export class WhisperAgent extends Emitter<AgentEvents> {
   /** Someone we may owe a group key just sent us something: retry now instead of waiting for the backoff. */
   private nudge(agentId: string) {
     void this.redeliverKeys(true, agentId).catch(() => {});
+    void this.flushOutbox(true, agentId).catch(() => {});
+  }
+
+  /**
+   * Re-sends DMs whose receipt has not arrived: with backoff (30 s doubling to 30 min), or at once
+   * (`now`) when the recipient shows signs of life. Each resend is sealed afresh; the recipient
+   * drops it as a duplicate and receipts it again if it already has it.
+   */
+  private async flushOutbox(now = false, onlyTo?: string, queuedBefore?: number) {
+    if (!this.running || this.flushing) return;
+    this.flushing = true;
+    try {
+      for (const [key, e] of await this.opts.store.list<OutboxEntry>("outbox/")) {
+        if (onlyTo && e.to !== onlyTo) continue;
+        if (queuedBefore !== undefined && e.firstAt >= queuedBefore) continue;
+        if (now ? Date.now() - e.lastSentAt < 1000 : e.nextAt > Date.now()) continue;
+        const idx = await this.opts.store.get<string | number>(K.msgIndex(e.msgId));
+        const sm = typeof idx === "string" ? await this.opts.store.get<StoredMessage>(idx) : undefined;
+        const contact = await this.getContact(e.to);
+        const expired = Date.now() - e.firstAt > this.opts.dmRetryWindowMs || (sm?.message.expiresAt !== undefined && sm.message.expiresAt < Date.now());
+        if (!sm || sm.acked || !contact || contact.trust === "blocked" || expired) {
+          await this.opts.store.delete(key);
+          if (expired && sm && !sm.acked) this.log.warn(`gave up on DM ${e.msgId} to ${e.to}: no receipt within the retry window`);
+          continue;
+        }
+        e.attempts += 1;
+        e.lastSentAt = Date.now();
+        // After a sign of life, check again soon in case this copy is lost too; otherwise back off.
+        e.nextAt = Date.now() + (now ? 5000 : Math.min(this.opts.groupRedeliverMs * 2 * 2 ** e.attempts, 30 * 60_000));
+        await this.opts.store.set(key, e);
+        const m = sm.message;
+        await this.publish(contact.card.inbox, sealDirect(this.identity, this._card, contact.card, m), { kind: "dm", message: m }).catch((err) =>
+          this.log.warn(`resend of ${e.msgId} failed`, err),
+        );
+      }
+    } finally {
+      this.flushing = false;
+    }
+  }
+
+  /** Outbound DMs still waiting for a receipt. */
+  async outbox(): Promise<Array<{ id: string; to: string; attempts: number; since: number }>> {
+    return (await this.opts.store.list<OutboxEntry>("outbox/")).map(([, e]) => ({ id: e.msgId, to: e.to, attempts: e.attempts, since: e.firstAt }));
   }
 
   private async announce() {
@@ -1164,6 +1243,11 @@ export class WhisperAgent extends Emitter<AgentEvents> {
               sm.acked = true;
               await this.opts.store.set(entry, sm);
             }
+          }
+          const ob = await this.opts.store.get<OutboxEntry>(K.outbox(id));
+          if (ob && ob.to === m.from) {
+            await this.opts.store.delete(K.outbox(id));
+            this.emit("delivered", { id, to: m.from, afterMs: Date.now() - ob.firstAt, attempts: ob.attempts });
           }
           this.ackWaiters.get(id)?.();
           this.emit("ack", { id, from: m.from });

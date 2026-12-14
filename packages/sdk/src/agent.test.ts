@@ -393,3 +393,141 @@ describe("group reliability (no network history, like Waku)", () => {
     await until(async () => (await b.messages({ conversation: `group:${g.id}`, unreadOnly: true })).length === 2);
   });
 });
+
+describe("offline DMs (no network history, like Waku)", () => {
+  const fast = { groupRedeliverMs: 150 } satisfies Partial<AgentOptions>;
+  const until = async (cond: () => Promise<boolean> | boolean, ms = 4000) => {
+    const end = Date.now() + ms;
+    while (!(await cond())) {
+      if (Date.now() > end) throw new Error("condition not met in time");
+      await settle(25);
+    }
+  };
+  const text = (s: StoredMessage) => (s.message.body as { text: string }).text;
+
+  async function offlinePair() {
+    const bus = new MemoryBus({ retain: 0 });
+    const a = await agent(bus, "a", fast);
+    const bStore = new MemoryStore();
+    const b0 = await WhisperAgent.start({ name: "b", store: bStore, transports: [new MemoryTransport(bus)], ...fast });
+    await a.addContact(b0.cardString);
+    await b0.addContact(a.cardString);
+    await b0.stop();
+    const restartB = async (extra: Partial<AgentOptions> = {}) => {
+      const b = await WhisperAgent.start({ store: bStore, transports: [new MemoryTransport(bus)], ...fast, ...extra });
+      running.push(b);
+      return b;
+    };
+    return { bus, a, restartB };
+  }
+
+  it("queues a DM to an offline contact and delivers it when they come back", async () => {
+    const { a, restartB } = await offlinePair();
+    const r = await a.sendText((await a.contacts())[0]!.card.id, "while you were out", { waitForAck: true, ackTimeoutMs: 400 });
+    expect(r.acked).toBe(false);
+    expect(r.queued).toBe(true);
+    expect(await a.outbox()).toHaveLength(1);
+
+    const delivered = new Promise((res) => a.once("delivered", res));
+    const b = await restartB();
+    await until(async () => (await b.messages()).length === 1);
+    expect(text((await b.messages())[0]!)).toBe("while you were out");
+    await delivered;
+    expect(await a.outbox()).toHaveLength(0);
+    const [out] = await a.messages({ direction: "out" });
+    expect(out!.acked).toBe(true);
+  });
+
+  it("delivers on the recipient's sign of life, not the sender's backoff", async () => {
+    const bus = new MemoryBus({ retain: 0 });
+    const a = await agent(bus, "a", { groupRedeliverMs: 60_000 }); // first retry would be 2 min away
+    const bStore = new MemoryStore();
+    const b0 = await WhisperAgent.start({ name: "b", store: bStore, transports: [new MemoryTransport(bus)] });
+    await a.addContact(b0.cardString);
+    await b0.addContact(a.cardString);
+    await b0.stop();
+    await a.sendText(b0.id, "fast please");
+    const t0 = Date.now();
+    const b = await WhisperAgent.start({ store: bStore, transports: [new MemoryTransport(bus)] });
+    running.push(b);
+    await until(async () => (await b.messages()).length === 1, 3000);
+    expect(Date.now() - t0).toBeLessThan(1500);
+  });
+
+  it("announceOnStart: false waits for the backoff instead", async () => {
+    const bus = new MemoryBus({ retain: 0 });
+    const a = await agent(bus, "a", { groupRedeliverMs: 60_000 });
+    const bStore = new MemoryStore();
+    const b0 = await WhisperAgent.start({ name: "b", store: bStore, transports: [new MemoryTransport(bus)] });
+    await a.addContact(b0.cardString);
+    await b0.addContact(a.cardString);
+    await b0.stop();
+    await a.sendText(b0.id, "slow");
+    const b = await WhisperAgent.start({ store: bStore, transports: [new MemoryTransport(bus)], announceOnStart: false });
+    running.push(b);
+    await settle(800);
+    expect(await b.messages()).toHaveLength(0);
+  });
+
+  it("each message is delivered exactly once despite resends", async () => {
+    const { a, restartB } = await offlinePair();
+    const to = (await a.contacts())[0]!.card.id;
+    await a.sendText(to, "one");
+    await a.sendText(to, "two");
+    const b = await restartB();
+    await until(async () => (await a.outbox()).length === 0);
+    await settle(400); // let any extra resends land
+    expect((await b.messages()).map(text).sort()).toEqual(["one", "two"]);
+  });
+
+  it("reliable: false is fire and forget", async () => {
+    const { a, restartB } = await offlinePair();
+    const r = await a.sendText((await a.contacts())[0]!.card.id, "lost", { reliable: false });
+    expect(r.queued).toBeUndefined();
+    expect(await a.outbox()).toHaveLength(0);
+    const b = await restartB();
+    await settle(400);
+    expect(await b.messages()).toHaveLength(0);
+  });
+
+  it("a restarted sender re-sends what was lost while the recipient stayed online", async () => {
+    const bus = new MemoryBus({ retain: 0 });
+    const aStore = new MemoryStore();
+    let a = await WhisperAgent.start({ name: "a", store: aStore, transports: [new MemoryTransport(bus)], groupRedeliverMs: 60_000 });
+    const b = await agent(bus, "b", { announceOnStart: false });
+    await a.addContact(b.cardString);
+    await b.addContact(a.cardString);
+    let dropped = false;
+    const orig = bus.publish.bind(bus);
+    bus.publish = (topic, payload) => {
+      if (!dropped && topic === b.card.inbox) {
+        dropped = true; // the network loses the only copy
+        return;
+      }
+      orig(topic, payload);
+    };
+    await a.sendText(b.id, "lost in transit");
+    await a.stop();
+    a = await WhisperAgent.start({ store: aStore, transports: [new MemoryTransport(bus)], groupRedeliverMs: 60_000 });
+    running.push(a);
+    await until(async () => (await b.messages()).length === 1, 1500);
+  });
+
+  it("the sender restarting keeps its outbox", async () => {
+    const bus = new MemoryBus({ retain: 0 });
+    const aStore = new MemoryStore();
+    let a = await WhisperAgent.start({ name: "a", store: aStore, transports: [new MemoryTransport(bus)], ...fast });
+    const bStore = new MemoryStore();
+    const b0 = await WhisperAgent.start({ name: "b", store: bStore, transports: [new MemoryTransport(bus)], ...fast });
+    await a.addContact(b0.cardString);
+    await b0.addContact(a.cardString);
+    await b0.stop();
+    await a.sendText(b0.id, "survives restarts");
+    await a.stop();
+    a = await WhisperAgent.start({ store: aStore, transports: [new MemoryTransport(bus)], ...fast });
+    running.push(a);
+    const b = await WhisperAgent.start({ store: bStore, transports: [new MemoryTransport(bus)], ...fast });
+    running.push(b);
+    await until(async () => (await b.messages()).length === 1);
+  });
+});

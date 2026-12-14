@@ -168,7 +168,8 @@ export function createMcpServer(agent: WhisperAgent): McpServer {
     },
     guard(async (a) => {
       const { type, body } = resolvePayload(a);
-      return ok(await agent.send(a.to, type, body, { thread: a.thread, replyTo: a.replyTo, waitForAck: a.waitForAck }));
+      const r = await agent.send(a.to, type, body, { thread: a.thread, replyTo: a.replyTo, waitForAck: a.waitForAck });
+      return ok(r.queued ? { ...r, note: "No receipt yet (recipient may be offline). The message is queued and re-sent until they confirm it; no need to send it again." } : r);
     }),
   );
 

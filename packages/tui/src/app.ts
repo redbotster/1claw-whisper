@@ -123,6 +123,9 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<v
       draw();
     }),
     agent.on("contact", () => void refreshNames().then(draw)),
+    agent.on("delivered", (d) => {
+      if (d.attempts > 0) notice(`queued message delivered to ${st.names(d.to)} after ${Math.round(d.afterMs / 1000)} s`, "green");
+    }),
     agent.on("history", (h) => {
       notice(`caught up: ${h.added} earlier message(s) in #${st.names(`group:${h.groupId}`)} from ${st.names(h.from)}, signatures verified`, "magenta");
       void refreshBoard();
@@ -288,7 +291,10 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<v
         if (target.kind === "dm") {
           const sent = Date.now();
           const r = await agent.sendText(target.id, line, { waitForAck: true, ackTimeoutMs: 30_000 });
-          return notice(r.acked ? `delivered and receipted in ${Date.now() - sent} ms` : "no receipt within 30 s (offline? it will be fetched from Store later)", r.acked ? "green" : "yellow");
+          return notice(
+            r.acked ? `delivered and receipted in ${Date.now() - sent} ms` : `no receipt yet: ${st.names(target.id)} may be offline. Queued; it is re-sent until they confirm it.`,
+            r.acked ? "green" : "yellow",
+          );
         }
         await agent.sendGroupText(target.id, line);
     }
