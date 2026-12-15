@@ -58,6 +58,11 @@ fi
 ATTACH="$WHOME/$PROFILE/mcp.json"
 tui_url() { node -e 'try{console.log(require(process.argv[1]).mcpServers.whisper.url)}catch{process.exit(1)}' "$ATTACH" 2>/dev/null; }
 tui_up() { [ -f "$ATTACH" ] && curl -s -o /dev/null -m 3 "$(tui_url)"; }
+# A TUI that has run for this profile before may still be starting (connecting to Waku): give it a minute.
+if ! tui_up && [ -f "$WHOME/$PROFILE/mcp-endpoint.json" ] && [ "$CHECK_ONLY" = 0 ]; then
+  dim "  - waiting up to 60 s for the Whisper TUI (profile $PROFILE) to come up…"
+  for _ in $(seq 1 30); do tui_up && break; sleep 2; done
+fi
 if tui_up; then
   check 0 "Whisper TUI running for profile \"$PROFILE\" (agent will use its identity)" ""
   MCP_CONFIG="$ATTACH"
