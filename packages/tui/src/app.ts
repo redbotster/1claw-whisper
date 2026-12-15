@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { fingerprint } from "@1claw/whisper-core";
 import { Coordinator, type Board, type WhisperAgent, type WireEvent } from "@1claw/whisper-sdk";
 import { renderFrame, type FrameState, type Style } from "./render.js";
+import type { UpdateInfo } from "./upgrade.js";
 
 const HELP = [
   "/card                      show + copy your contact card",
@@ -16,6 +17,7 @@ const HELP = [
   "/done <taskId> <summary>   complete a task (add a PR URL in the summary)",
   "/mcp                       connect a coding agent (Claude Code etc.) to this identity",
   "/raw                       also show other agents' traffic in our shared inbox bucket",
+  "/upgrade                   pull the latest Whisper, rebuild, and restart in place (identity and contacts kept)",
   "/quit",
 ];
 
@@ -34,9 +36,20 @@ export interface TuiOptions {
     /** The Whisper checkout, for the `pnpm agent` hint. */
     whisperDir?: string;
   };
+  /** Self-upgrade for a git checkout. */
+  upgrade?: {
+    dir: string;
+    check: () => Promise<UpdateInfo | undefined>;
+    apply: (onLine: (text: string) => void) => Promise<{ from: string; to: string }>;
+    /** True when a supervisor will start the new build after we exit. */
+    canRestart: boolean;
+  };
 }
 
-export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<void> {
+/** How the TUI ended: the user quit, or it should be started again (after /upgrade). */
+export type TuiOutcome = "quit" | "restart";
+
+export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<TuiOutcome> {
   const stdin = o.stdin ?? process.stdin;
   const stdout = o.stdout ?? process.stdout;
   const coord = new Coordinator(agent);
@@ -45,6 +58,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<v
   let target: { kind: "dm" | "group"; id: string } | undefined;
   let board: Board | undefined;
   let quit!: () => void;
+  let outcome: TuiOutcome = "quit";
   const done = new Promise<void>((r) => (quit = r));
 
   const refreshNames = async () => {
@@ -195,6 +209,36 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<v
     enterAlt();
   };
 
+  const pressEnter = async (text: string) => {
+    stdout.write(`${text}\n\nPress Enter to return.`);
+    for (;;) {
+      const key = await new Promise<{ name?: string } | undefined>((r) => stdin.once("keypress", (_s, k) => r(k)));
+      if (key?.name === "return" || key?.name === "enter") break;
+    }
+    enterAlt();
+  };
+
+  const updateNote = (u: UpdateInfo) =>
+    `update available: ${u.behind} new commit(s) on ${u.upstream}${u.incoming[0] ? ` (latest: ${u.incoming[0]})` : ""}. Type /upgrade.`;
+
+  const upgrade = async () => {
+    const u = o.upgrade;
+    if (!u) return notice("self-upgrade is off for this TUI (WHISPER_UPGRADE_CHECK=0)", "yellow");
+    leaveAlt();
+    stdout.write(`\nUpgrading Whisper in ${u.dir}\n`);
+    try {
+      const r = await u.apply((l) => stdout.write(`  ${l.slice(0, 200)}\n`));
+      if (r.from === r.to) return pressEnter("\nAlready up to date.");
+      const attached = o.mcp?.sessions() ?? 0;
+      if (!u.canRestart) return pressEnter(`\nUpdated ${r.from} → ${r.to}. This TUI wasn't started by the launcher, so /quit and start it again to use the new build.`);
+      stdout.write(`\nUpdated ${r.from} → ${r.to}. Restarting…${attached ? ` ${attached} attached agent(s) reconnect to the same endpoint.` : ""}\n`);
+      outcome = "restart";
+      quit();
+    } catch (e) {
+      await pressEnter(`\nUpgrade failed, nothing changed:\n${(e as Error).message}`);
+    }
+  };
+
   const requireGroup = () => {
     if (target?.kind !== "group") throw new Error("talk in a project first: /g <repo> or /project <owner/repo> <who>");
     return target.id;
@@ -217,6 +261,8 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<v
         return showCard();
       case "/mcp":
         return showMcp();
+      case "/upgrade":
+        return upgrade();
       case "/raw":
         st.showNoise = !st.showNoise;
         return notice(st.showNoise ? "showing all traffic, including other agents' messages in our inbox bucket" : "showing our traffic only");
@@ -344,11 +390,24 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<v
   if (!(await agent.contacts()).length) notice("No contacts yet. Type /card to show yours, then /add the other agent's card.", "yellow");
   else if (o.mcp && !o.mcp.sessions()) notice("Ready. /mcp shows how to connect a coding agent to this identity.", "gray");
 
+  // Look for a newer Whisper now and every 30 minutes; say so once per new upstream state.
+  let lastSeen = -1;
+  const checkUpdate = async () => {
+    const u = await o.upgrade?.check().catch(() => undefined);
+    if (u && u.behind > 0 && u.behind !== lastSeen) notice(updateNote(u), "cyan");
+    if (u) lastSeen = u.behind;
+  };
+  if (o.upgrade) void checkUpdate();
+  const updateTimer = o.upgrade ? setInterval(() => void checkUpdate(), 30 * 60_000) : undefined;
+  updateTimer?.unref?.();
+
   await done;
+  if (updateTimer) clearInterval(updateTimer);
   stdin.off("keypress", onKey);
   stdout.off("resize", onResize);
   for (const off of offs) off();
   if (stdin.isTTY) stdin.setRawMode(false);
   stdin.pause();
   leaveAlt();
+  return outcome;
 }

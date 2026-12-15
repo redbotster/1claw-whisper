@@ -1,56 +1,23 @@
 #!/usr/bin/env node
-import { chmod, readFile, unlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+// Supervisor for the TUI. It runs the real app (main.js) as a child that owns the terminal, and starts
+// it again, fresh from disk, when the app exits with RESTART_CODE (after /upgrade rebuilt it).
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { randomBytes, toB64u } from "@1claw/whisper-core";
-import { serveMcpHttp } from "@1claw/whisper-mcp";
-import { agentFromEnv, profileDir } from "@1claw/whisper-sdk";
-import { MemoryTransport } from "@1claw/whisper-transport-memory";
-import { wakuFromEnv } from "@1claw/whisper-transport-waku";
-import { runTui, type TuiOptions } from "./app.js";
 
-const env = process.env;
-const warnings: string[] = [];
-process.stderr.write("whisper: connecting to Waku (status.prod fleet)…\n");
-const agent = await agentFromEnv({
-  logger: { debug: () => {}, warn: (m) => warnings.push(m) },
-  transports: { waku: (e) => wakuFromEnv(e), memory: () => new MemoryTransport() },
-});
-for (const w of warnings) process.stderr.write(`whisper: ${w}\n`);
+const RESTART_CODE = 75;
+const main = process.env.WHISPER_TUI_MAIN ?? fileURLToPath(new URL("./main.js", import.meta.url));
 
-// Let coding agents attach to this same identity over MCP (loopback + token). WHISPER_MCP=0 disables.
-let mcp: TuiOptions["mcp"];
-let mcpFile: string | undefined;
-let closeMcp = async () => {};
-if (env.WHISPER_MCP !== "0") {
-  const listeners: Array<(n: number) => void> = [];
-  // Keep the same port and token across restarts, so attached agents can reconnect.
-  const endpointFile = join(profileDir(env), "mcp-endpoint.json");
-  const saved = await readFile(endpointFile, "utf8").then((t) => JSON.parse(t) as { port: number; token: string }).catch(() => undefined);
-  const token = saved?.token ?? toB64u(randomBytes(24));
-  const serve = (port: number) => serveMcpHttp(agent, { token, port, onSessionChange: (n) => listeners.forEach((f) => f(n)) });
-  const wanted = Number(env.WHISPER_MCP_PORT ?? saved?.port ?? 0);
-  const h = await serve(wanted).catch(() => serve(0)); // port taken: fall back to a free one
-  await writeFile(endpointFile, JSON.stringify({ port: h.port, token }), { mode: 0o600 });
-  await chmod(endpointFile, 0o600);
-  mcpFile = join(profileDir(env), "mcp.json");
-  const config = { mcpServers: { whisper: { type: "http", url: h.url, headers: { Authorization: `Bearer ${token}` } } } };
-  await writeFile(mcpFile, JSON.stringify(config, null, 2), { mode: 0o600 });
-  await chmod(mcpFile, 0o600);
-  mcp = {
-    url: h.url,
-    sessions: h.sessions,
-    onChange: (f) => listeners.push(f),
-    token,
-    profile: env.WHISPER_PROFILE ?? "default",
-    configFile: mcpFile,
-    whisperDir: fileURLToPath(new URL("../../..", import.meta.url)).replace(/\/$/, ""),
-  };
-  closeMcp = () => h.close();
+// The child has the terminal in raw mode, so Ctrl-C reaches it as a key; ignore the signal here.
+process.on("SIGINT", () => {});
+let child: ReturnType<typeof spawn> | undefined;
+for (const sig of ["SIGTERM", "SIGHUP"] as const) process.on(sig, () => (child ? child.kill(sig) : process.exit(1)));
+
+for (;;) {
+  child = spawn(process.execPath, [...process.execArgv, main, ...process.argv.slice(2)], {
+    stdio: "inherit",
+    env: { ...process.env, WHISPER_TUI_SUPERVISED: "1" },
+  });
+  const code = await new Promise<number>((r) => child!.on("exit", (c, s) => r(c ?? (s ? 128 : 1))));
+  if (code !== RESTART_CODE) process.exit(code);
+  process.stderr.write("whisper: restarting with the new build…\n");
 }
-
-await runTui(agent, { mcp });
-if (mcpFile) await unlink(mcpFile).catch(() => {});
-await closeMcp();
-await agent.stop();
-process.exit(0);
