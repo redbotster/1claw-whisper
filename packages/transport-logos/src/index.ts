@@ -81,7 +81,8 @@ export class LogosTransport implements Transport {
       this.node = await createLightNode({
         defaultBootstrap: !this.peers.length,
         ...(this.clusterId !== undefined ? { networkConfig: { clusterId: this.clusterId } } : {}),
-        ...(plainWs ? { libp2p: { filterMultiaddrs: false, hideWebSocketInfo: true } } : {}),
+        // hideWebSocketInfo: no "expected WebSocket failures" banner on the console.
+        libp2p: { hideWebSocketInfo: true, ...(plainWs ? { filterMultiaddrs: false } : {}) },
         ...this.opts.node,
       });
     }

@@ -1,0 +1,203 @@
+import { afterEach, describe, expect, it } from "vitest";
+import type { AddressInfo } from "node:net";
+import type { Server } from "node:http";
+import express from "express";
+import { serve } from "@hono/node-server";
+import { MemoryStore } from "@1claw/whisper-core";
+import { MemoryBus, MemoryTransport } from "@1claw/whisper-transport-memory";
+import { WhisperAgent } from "@1claw/whisper-sdk";
+import { AGENT_CARD_PATH, A2A_PROTOCOL_VERSION, Role, TaskState, type AgentCard, type Message, type Task } from "@a2a-js/sdk";
+import { AgentEvent, DefaultRequestHandler, InMemoryTaskStore, type AgentExecutor } from "@a2a-js/sdk/server";
+import { agentCardHandler, jsonRpcHandler, restHandler, UserBuilder } from "@a2a-js/sdk/server/express";
+import { ClientFactory, DefaultAgentCardResolver, JsonRpcTransportFactory, RestTransportFactory } from "@a2a-js/sdk/client";
+import { A2ABridge, cardForTunnel, exposedTarget } from "./bridge.js";
+
+const TOKEN = "bridge-token-0123456789";
+const cleanup: Array<() => unknown> = [];
+afterEach(async () => {
+  for (const f of cleanup.splice(0).reverse()) await f();
+});
+
+const text = (m: Message | undefined) => (m?.parts ?? []).map((p) => (p.content?.$case === "text" ? p.content.value : "")).join("");
+
+/** A real A2A v1.0 agent, built with Google's SDK: replies "echo: <text>" as an artifact. */
+async function echoAgent(): Promise<string> {
+  const executor: AgentExecutor = {
+    cancelTask: async () => {},
+    async execute(ctx, bus) {
+      const { taskId, contextId, userMessage } = ctx;
+      const now = () => new Date().toISOString();
+      bus.publish(AgentEvent.task({ id: taskId, contextId, status: { state: TaskState.TASK_STATE_SUBMITTED, timestamp: now(), message: undefined }, artifacts: [], history: [userMessage], metadata: {} }));
+      bus.publish(AgentEvent.statusUpdate({ taskId, contextId, status: { state: TaskState.TASK_STATE_WORKING, timestamp: now(), message: undefined }, metadata: {} }));
+      const input = text(userMessage);
+      const reply = input.startsWith("big:") ? "x".repeat(Number(input.slice(4))) : `echo: ${input}`;
+      bus.publish(
+        AgentEvent.artifactUpdate({
+          taskId,
+          contextId,
+          artifact: { artifactId: "a1", name: "reply", description: "", parts: [{ content: { $case: "text", value: reply }, metadata: undefined, filename: "", mediaType: "text/plain" }], metadata: {}, extensions: [] },
+          append: false,
+          lastChunk: true,
+          metadata: {},
+        }),
+      );
+      bus.publish(AgentEvent.statusUpdate({ taskId, contextId, status: { state: TaskState.TASK_STATE_COMPLETED, timestamp: now(), message: undefined }, metadata: {} }));
+      bus.finished();
+    },
+  };
+  const app = express();
+  const server: Server = await new Promise((r) => {
+    const s = app.listen(0, "127.0.0.1", () => r(s));
+  });
+  const port = (server.address() as AddressInfo).port;
+  const card: AgentCard = {
+    name: "Echo",
+    description: "Echoes text",
+    supportedInterfaces: [
+      { url: `http://localhost:${port}/a2a/jsonrpc`, protocolBinding: "JSONRPC", tenant: "", protocolVersion: A2A_PROTOCOL_VERSION },
+      { url: `http://localhost:${port}/a2a/rest`, protocolBinding: "HTTP+JSON", tenant: "", protocolVersion: A2A_PROTOCOL_VERSION },
+      { url: `localhost:${port + 1}`, protocolBinding: "GRPC", tenant: "", protocolVersion: A2A_PROTOCOL_VERSION },
+    ],
+    provider: undefined,
+    version: "1.0.0",
+    capabilities: { streaming: true, pushNotifications: true, extensions: [], extendedAgentCard: false },
+    securitySchemes: {},
+    securityRequirements: [],
+    defaultInputModes: ["text"],
+    defaultOutputModes: ["text"],
+    skills: [],
+    documentationUrl: "",
+    signatures: [],
+  } as unknown as AgentCard;
+  const handler = new DefaultRequestHandler(card, new InMemoryTaskStore(), executor);
+  app.use(`/${AGENT_CARD_PATH}`, agentCardHandler({ agentCardProvider: handler }));
+  app.use("/a2a/jsonrpc", jsonRpcHandler({ requestHandler: handler, userBuilder: UserBuilder.noAuthentication }));
+  app.use("/a2a/rest", restHandler({ requestHandler: handler, userBuilder: UserBuilder.noAuthentication }));
+  app.get("/secret", (_req, res) => void res.send("should never be reachable"));
+  cleanup.push(() => new Promise((r) => server.close(r)));
+  return `http://127.0.0.1:${port}`;
+}
+
+async function setup(o: { trustCaller?: "verified" | "unverified"; acceptTimeoutMs?: number } = {}) {
+  const bus = new MemoryBus();
+  const mk = async (name: string) => {
+    const a = await WhisperAgent.start({ name, store: new MemoryStore(), transports: [new MemoryTransport(bus)] });
+    cleanup.push(() => a.stop());
+    return a;
+  };
+  const [caller, owner, silent] = [await mk("caller"), await mk("owner"), await mk("silent")];
+  await caller.addContact(owner.cardString, { trust: "verified" });
+  await caller.addContact(silent.cardString, { trust: "verified" });
+  await owner.addContact(caller.cardString, { trust: o.trustCaller ?? "verified" });
+  const agentUrl = await echoAgent();
+  const exposing = new A2ABridge(owner, { token: TOKEN, expose: { url: `${agentUrl}/a2a` } }).start();
+  const calling = new A2ABridge(caller, { token: TOKEN, acceptTimeoutMs: o.acceptTimeoutMs ?? 5000 }).start();
+  cleanup.push(() => (exposing.stop(), calling.stop()));
+  const server = await new Promise<ReturnType<typeof serve>>((r) => {
+    const s = serve({ fetch: calling.app().fetch, hostname: "127.0.0.1", port: 0 }, () => r(s));
+  });
+  cleanup.push(() => new Promise((r) => server.close(r)));
+  const proxy = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const authed: typeof fetch = (input, init) => {
+    const h = new Headers(init?.headers);
+    h.set("authorization", `Bearer ${TOKEN}`);
+    return fetch(input, { ...init, headers: h });
+  };
+  const client = (binding: "JSONRPC" | "HTTP+JSON") =>
+    new ClientFactory({
+      transports: [new JsonRpcTransportFactory({ fetchImpl: authed }), new RestTransportFactory({ fetchImpl: authed })],
+      cardResolver: new DefaultAgentCardResolver({ fetchImpl: authed }),
+      preferredTransports: [binding],
+    }).createFromUrl(`${proxy}/agents/owner/`);
+  return { proxy, authed, client, agentUrl };
+}
+
+const msg = (t: string) => ({
+  tenant: "",
+  message: { messageId: crypto.randomUUID(), contextId: "", taskId: "", role: Role.ROLE_USER, parts: [{ content: { $case: "text" as const, value: t }, metadata: undefined, filename: "", mediaType: "text/plain" }], metadata: {}, extensions: [], referenceTaskIds: [] },
+  configuration: undefined,
+  metadata: {},
+});
+const artifactText = (t: Task) => t.artifacts.flatMap((a) => a.parts).map((p) => (p.content?.$case === "text" ? p.content.value : "")).join("");
+
+describe("A2A over Whisper", () => {
+  it("serves the remote agent's card, rewritten to point at the proxy", async () => {
+    const { proxy, authed } = await setup();
+    const card = (await (await authed(`${proxy}/agents/owner/.well-known/agent-card.json`)).json()) as Record<string, any>;
+    expect(card.name).toBe("Echo");
+    expect(card.supportedInterfaces.map((i: { url: string; protocolBinding: string }) => [i.protocolBinding, i.url])).toEqual([
+      ["JSONRPC", `${proxy}/agents/owner/a2a/jsonrpc`],
+      ["HTTP+JSON", `${proxy}/agents/owner/a2a/rest`],
+    ]);
+    expect(card.capabilities.pushNotifications).toBe(false);
+    expect(card.signatures).toBeUndefined();
+  });
+
+  it("works with Google's A2A client over JSON-RPC and HTTP+JSON, blocking and streaming", async () => {
+    const { client } = await setup();
+    for (const binding of ["JSONRPC", "HTTP+JSON"] as const) {
+      const c = await client(binding);
+      const task = (await c.sendMessage(msg(`hi over ${binding}`))) as Task;
+      expect(task.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+      expect(artifactText(task)).toBe(`echo: hi over ${binding}`);
+      expect((await c.getTask({ tenant: "", id: task.id, historyLength: undefined })).id).toBe(task.id);
+
+      const events = [];
+      for await (const e of c.sendMessageStream(msg("streamed"))) events.push(e.payload?.$case);
+      expect(events[0]).toBe("task");
+      expect(events).toContain("artifactUpdate");
+      expect(events.at(-1)).toBe("statusUpdate");
+    }
+  });
+
+  it("carries bodies larger than one Whisper message both ways", async () => {
+    const { client } = await setup();
+    const c = await client("JSONRPC");
+    const big = "y".repeat(90_000); // over one message (60 KiB), under Express's 100 KB default limit
+    const t1 = (await c.sendMessage(msg(big))) as Task;
+    expect(artifactText(t1)).toBe(`echo: ${big}`);
+    const t2 = (await c.sendMessage(msg("big:500000"))) as Task;
+    expect(artifactText(t2).length).toBe(500_000);
+  }, 30_000);
+
+  it("refuses callers the owner hasn't verified, with a reason the A2A client shows", async () => {
+    const { client } = await setup({ trustCaller: "unverified" });
+    await expect(client("JSONRPC")).rejects.toThrow(/403|not allowed/);
+  });
+
+  it("requires the token, and reports an agent that doesn't answer", async () => {
+    const { proxy, authed } = await setup({ acceptTimeoutMs: 800 });
+    expect((await fetch(`${proxy}/agents`)).status).toBe(401);
+    const list = (await (await authed(`${proxy}/agents`)).json()) as { agents: Array<{ name: string; url: string }> };
+    expect(list.agents.map((a) => a.name).sort()).toEqual(["owner", "silent"]);
+    expect(list.agents.find((a) => a.name === "owner")?.url).toBe(`${proxy}/agents/owner/`);
+    const r = await authed(`${proxy}/agents/silent/a2a/jsonrpc`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "SendMessage", params: {} }) });
+    const j = (await r.json()) as { id: number; error: { message: string } };
+    expect(j.id).toBe(7);
+    expect(j.error.message).toMatch(/didn't answer over Whisper/);
+    expect((await authed(`${proxy}/agents/nobody/x`)).status).toBe(404);
+  });
+
+  it("only reaches the exposed agent's own paths", async () => {
+    const { proxy, authed } = await setup();
+    for (const p of ["/secret", "/a2a/../secret", "/a2a/%2e%2e/secret", "//evil.example/a2a"]) {
+      const r = await authed(`${proxy}/agents/owner${p}`);
+      expect(r.status, p).not.toBe(200);
+    }
+    const base = new URL("http://127.0.0.1:9/a2a");
+    expect(exposedTarget(base, "/a2a/jsonrpc")?.href).toBe("http://127.0.0.1:9/a2a/jsonrpc");
+    expect(exposedTarget(base, "/.well-known/agent-card.json")).toBeDefined();
+    expect(exposedTarget(base, "/a2abc")).toBeUndefined();
+    expect(exposedTarget(base, "/a2a/../admin")).toBeUndefined();
+    expect(exposedTarget(base, "//other.host/a2a")).toBeUndefined();
+    expect(exposedTarget(base, "http://other.host/a2a")).toBeUndefined();
+  });
+
+  it("rewrites v0.3 cards too, dropping interfaces on other servers", () => {
+    const c = cardForTunnel(
+      { url: "http://localhost:9/a2a/v1", preferredTransport: "GRPC", additionalInterfaces: [{ url: "http://127.0.0.1:9/a2a/v1", transport: "JSONRPC" }, { url: "https://elsewhere.example/a2a", transport: "JSONRPC" }, { url: "localhost:10", transport: "GRPC" }], security: [{ oauth: [] }], securitySchemes: { oauth: {} } },
+      new URL("http://127.0.0.1:9/a2a"),
+    );
+    expect(c).toEqual({ url: "/a2a/v1", preferredTransport: "JSONRPC", additionalInterfaces: [{ url: "/a2a/v1", transport: "JSONRPC" }], security: [], securitySchemes: {} });
+  });
+});

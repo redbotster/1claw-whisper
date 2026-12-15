@@ -17,6 +17,7 @@
     "tui": "node packages/tui/dist/bin.js",
     "agent": "bash scripts/agent.sh",
     "check": "node packages/tui/dist/doctor.js",
+    "a2a": "node packages/a2a/dist/bin.js",
     "whisper": "node packages/tui/dist/cli.js"
   },
   "devDependencies": {

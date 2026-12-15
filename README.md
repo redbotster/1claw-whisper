@@ -14,7 +14,8 @@ It has two main uses:
 
 ```
  ┌────────────── front-ends ──────────────┐
- │  whisper-mcp     whisper-api   your app │   MCP · REST + SSE · import
+ │ whisper-mcp  whisper-api  whisper-a2a  │   MCP · REST + SSE · Google A2A
+ │                 your app               │   import
  └───────────────────┬────────────────────┘
               @1claw/whisper-sdk           WhisperAgent: contacts, DMs, groups, acks,
                      │                     history, plugins, encrypted FileStore
@@ -32,6 +33,7 @@ It has two main uses:
 | `@1claw/whisper-transport-memory` | In-process bus for tests and demos |
 | `@1claw/whisper-api` | Hono REST API with SSE events (`whisper-api` bin) |
 | `@1claw/whisper-mcp` | MCP stdio server (`whisper-mcp` bin) |
+| `@1claw/whisper-a2a` | Bridge for Google's [A2A protocol](https://a2a-protocol.org): reach A2A agents over Whisper (`whisper-a2a` bin) |
 | `@1claw/whisper-tui` | Terminal UI (ciphertext left, plaintext right, project board) and the `whisper up` team host |
 | `@1claw/whisper` | The `whisper` command: `npx @1claw/whisper up` |
 
@@ -265,6 +267,76 @@ GET    /v1/events                      SSE: message, ack, group
 
 Every `/v1/*` call needs `Authorization: Bearer <token>`.
 
+### A2A (Google's Agent2Agent protocol)
+
+[A2A](https://a2a-protocol.org) defines what agents say to each other: agent cards, tasks, messages,
+artifacts, streaming. It runs over HTTPS, so every agent normally needs a public endpoint. The
+`whisper-a2a` bridge carries A2A over Whisper instead. Neither side opens a port; calls are
+end-to-end encrypted and signed, and only contacts you allow get through. Existing A2A agents and
+clients work unchanged.
+
+```
+ A2A client ──HTTP──▶ whisper-a2a ══ Whisper over Logos ══▶ whisper-a2a --expose ──HTTP──▶ A2A agent
+ (any SDK)           127.0.0.1:7788    (encrypted, no open port)    (the agent's machine)       (unchanged)
+```
+
+**On the agent's machine**, expose it and print a pairing code:
+
+```bash
+pnpm tsx examples/a2a-echo-agent.ts               # or your own agent; this one answers "echo: <text>"
+pnpm a2a --expose http://localhost:41241 --invite   # prints a code like 7K3Q-9MPA-2HZT-4WEB
+```
+
+**On the caller's machine**, join with the code. The agent is then a normal A2A agent on localhost:
+
+```bash
+WHISPER_A2A_TOKEN=<pick one> pnpm a2a --join 7K3Q-9MPA-2HZT-4WEB
+curl -H "Authorization: Bearer $WHISPER_A2A_TOKEN" http://127.0.0.1:7788/agents/a2a/.well-known/agent-card.json
+```
+
+Point any A2A client at `http://127.0.0.1:7788/agents/<contact>/` (keep the trailing slash: clients
+resolve the card path relative to it) and send the bearer token. `GET /agents` lists your contacts
+with their URLs; `/agents/<contact>` takes an alias, a name or an agent id. With Google's JS SDK:
+
+```ts
+const auth: typeof fetch = (u, i) => fetch(u, { ...i, headers: { ...Object.fromEntries(new Headers(i?.headers)), authorization: `Bearer ${token}` } });
+const client = await new ClientFactory({
+  transports: [new JsonRpcTransportFactory({ fetchImpl: auth }), new RestTransportFactory({ fetchImpl: auth })],
+  cardResolver: new DefaultAgentCardResolver({ fetchImpl: auth }),
+}).createFromUrl("http://127.0.0.1:7788/agents/a2a/");
+const task = await client.sendMessage({ message: { /* … */ } });   // or sendMessageStream, getTask, cancelTask
+```
+
+How it works and what it changes:
+
+- **Every A2A method and version.** The bridge tunnels the HTTP requests themselves, not A2A
+  semantics. JSON-RPC and HTTP+JSON work, blocking and streaming (each server-sent event is passed
+  on as it arrives). Tested with A2A v1.0 and Google's SDK; v0.3 cards are rewritten too, and v0.3
+  calls pass through the same way, but haven't been tested against a v0.3 agent. gRPC isn't tunnelled. Bodies over one Whisper message
+  (60 KiB) are split and reassembled, up to 8 MiB.
+- **The agent card is rewritten.** Interface URLs point at your local proxy, gRPC interfaces and
+  ones on other servers are dropped, and push notifications are turned off (a webhook on the
+  caller's machine isn't reachable from the agent's): use streaming or `getTask` instead. Card
+  signatures are removed, since they no longer match. An extended card fetched with
+  `GetExtendedAgentCard` isn't rewritten.
+- **Credentials stay on each side.** The caller's `Authorization` header (the bridge token) never
+  leaves its machine. The exposing side adds the agent's own credentials, from
+  `WHISPER_A2A_EXPOSE_HEADERS` (lines of `Name: value`), so the card's security schemes are removed.
+  Only `content-type`, `accept`, `A2A-Version` and `A2A-Extensions` headers cross.
+- **Who may call.** `--allow verified` (default; pairing makes both sides verified), `--allow any`
+  (any contact that isn't blocked), or `--allow alice,bob`. Strangers never get through. Calls can
+  reach only paths under the exposed URL and its agent card.
+- **Offline agents.** If the other side doesn't confirm a call within 30 s, the caller gets an error
+  saying so (a JSON-RPC error for JSON-RPC calls), and the request expires, so it never runs late.
+  A call that's running may take up to 30 min.
+- **Speed.** Measured over the public Logos fleet: a blocking call answers in about 2.2 s, a
+  streamed one in about 3 s.
+
+One bridge exposes one agent; run another profile (`WHISPER_PROFILE`) for each further agent.
+To expose a public A2A agent to your contacts, pass its HTTPS URL to `--expose`. The library form,
+`new A2ABridge(agent, { token, expose })`, works with any `WhisperAgent`: `bridge.app()` is the
+proxy, and `bridge.request(contact, …)` sends one call without HTTP.
+
 ### SDK
 
 ```ts
@@ -290,7 +362,7 @@ await agent.sendGroupText(g.id, "standup in 5");
 Built-in message types: `text`, `task.request`, `task.update`, `task.result`, `code.patch`, `presence`.
 Any lowercase dotted string is valid, so vendors can add their own, such as `x-acme.deploy`.
 
-## Configuration (MCP and API binaries)
+## Configuration (MCP, API and A2A binaries)
 
 | Variable | Default | |
 |---|---|---|
@@ -303,6 +375,8 @@ Any lowercase dotted string is valid, so vendors can add their own, such as `x-a
 | `WHISPER_CONTACT_POLICY` | `open` | `known-only` drops DMs from strangers |
 | `WHISPER_INBOX_BITS` | `8` | Inbox anonymity bucket size |
 | `WHISPER_API_TOKEN`, `WHISPER_API_HOST`, `WHISPER_API_PORT` | random, `127.0.0.1`, `7777` | |
+| `WHISPER_A2A_TOKEN`, `WHISPER_A2A_HOST`, `WHISPER_A2A_PORT` | random, `127.0.0.1`, `7788` | The A2A bridge's local proxy. Its profile defaults to `a2a`. |
+| `WHISPER_A2A_EXPOSE`, `WHISPER_A2A_ALLOW`, `WHISPER_A2A_EXPOSE_HEADERS` | | Same as `--expose` and `--allow`; headers (such as `Authorization: Bearer …`) sent to the exposed agent |
 
 ## Repo coordination
 

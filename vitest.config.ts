@@ -11,6 +11,7 @@ export default defineConfig({
       "@1claw/whisper-transport-logos": pkg("transport-logos"),
       "@1claw/whisper-sdk": pkg("sdk"),
       "@1claw/whisper-api": pkg("api"),
+      "@1claw/whisper-a2a": pkg("a2a"),
       "@1claw/whisper-mcp": pkg("mcp"),
       "@1claw/whisper-tui": pkg("tui"),
     },
