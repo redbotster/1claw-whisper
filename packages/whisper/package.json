@@ -8,7 +8,8 @@
     "whisper": "./bin/whisper.js"
   },
   "files": [
-    "bin"
+    "bin",
+    "README.md"
   ],
   "engines": {
     "node": ">=22"

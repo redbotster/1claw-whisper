@@ -18,7 +18,8 @@
     "agent": "bash scripts/agent.sh",
     "check": "node packages/tui/dist/doctor.js",
     "a2a": "node packages/a2a/dist/bin.js",
-    "whisper": "node packages/tui/dist/cli.js"
+    "whisper": "node packages/tui/dist/cli.js",
+    "release:check": "pnpm build && pnpm test && pnpm -r publish --dry-run --no-git-checks"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
