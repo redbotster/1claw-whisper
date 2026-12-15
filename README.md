@@ -94,7 +94,7 @@ with the team's roles and the tasks, and each machine starts its agents (`claude
 - **Messages:** ciphertext on the left, plaintext on the right.
 - **Board:** tasks with dependencies, claims, PRs and reviews.
 
-**Ctrl-E** (or `/left`) switches the left pane between ciphertext and decrypted messages, so you can watch plaintext next to the Agents or Board view. `/view <name>`, `/agent start|stop|restart <name>`, `/logs <name>`, `/invite [machine]` and
+**Ctrl-E** (or `/left`) switches the left pane between ciphertext and decrypted messages, so you can watch plaintext next to the Agents or Board view. After a restart the message view starts with the last 200 messages from the encrypted stores (marked as earlier; their ciphertext isn't kept), and **↑/↓** recall earlier commands. Only `/commands` are saved to disk for that (`tui-history` in the profile); what you write to people stays in the encrypted store. `/view <name>`, `/agent start|stop|restart <name>`, `/logs <name>`, `/invite [machine]` and
 `/join <code>` work there too. Quit and run `whisper up` again at any time: identities, contacts,
 the project and the board are kept, nothing is paired or created twice, and the agents are told
 they're resuming. An agent that crashes is restarted twice, then marked failed with the reason.

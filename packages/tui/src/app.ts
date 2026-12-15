@@ -4,7 +4,8 @@ import { readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fingerprint } from "@1claw/whisper-core";
-import { Coordinator, type Board, type WhisperAgent, type WireEvent } from "@1claw/whisper-sdk";
+import { Coordinator, type Board, type StoredMessage, type WhisperAgent, type WireEvent } from "@1claw/whisper-sdk";
+import { readFile, writeFile } from "node:fs/promises";
 import { renderFrame, type FrameState, type Line, type Style } from "./render.js";
 import type { TeamHost } from "./host.js";
 import type { A2AEndpoint } from "./a2a.js";
@@ -65,6 +66,8 @@ export interface TuiOptions {
   host?: TeamHost;
   /** The local A2A endpoint (Google's Agent2Agent protocol): this identity's (or, in whisper up, the operator's). */
   a2a?: A2AEndpoint;
+  /** Where Up/Down command history is kept across restarts (only /commands). */
+  historyFile?: string;
   /** Self-upgrade for a git checkout. */
   upgrade?: {
     dir: string;
@@ -73,6 +76,13 @@ export interface TuiOptions {
     /** True when a supervisor will start the new build after we exit. */
     canRestart: boolean;
   };
+}
+
+async function readHistory(f: string): Promise<string[]> {
+  return (await readFile(f, "utf8").catch(() => "")).split("\n").filter(Boolean);
+}
+async function saveHistory(f: string, lines: string[]) {
+  await writeFile(f, `${lines.join("\n")}\n`, { mode: 0o600 }).catch(() => undefined);
 }
 
 /** How the TUI ended: the user quit, or it should be started again (after /upgrade). */
@@ -237,13 +247,48 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
 
   // ---------------------------------------------------------------- agent events
   const onWire = (ev: WireEvent) => {
-      if (host) ev = { ...ev, seq: ++displaySeq };
+      // One numbering for replayed history and live traffic (and, in whisper up, every hosted identity).
+      ev = { ...ev, seq: ++displaySeq };
       if (ev.messageId && !seqByMsg.has(ev.messageId)) seqByMsg.set(ev.messageId, ev.seq);
       st.rows.push(ev);
       if (st.rows.length > 1000) st.rows.splice(0, st.rows.length - 1000);
       if (ev.message?.to.kind === "group" && target?.kind === "group" && ev.message.to.id === target.id) void refreshBoard();
       draw();
   };
+  // ---------------------------------------------------------------- history
+  // Earlier messages from the identities' encrypted stores, so a restart doesn't start from a blank screen.
+  const HISTORY_ROWS = 200;
+  {
+    const seen = new Set<string>();
+    const earlier: StoredMessage[] = [];
+    for (const a of hosted) {
+      for (const m of await a.messages({ limit: HISTORY_ROWS }).catch(() => [] as StoredMessage[])) {
+        // Tunnel traffic and housekeeping aren't conversation.
+        if (seen.has(m.message.id) || m.message.type.startsWith("a2a.http.") || m.message.type === "team.cards") continue;
+        seen.add(m.message.id);
+        earlier.push(m);
+      }
+    }
+    earlier.sort((x, y) => x.message.ts - y.message.ts);
+    for (const m of earlier.slice(-HISTORY_ROWS)) {
+      const seq = ++displaySeq;
+      seqByMsg.set(m.message.id, seq);
+      st.rows.push({ seq, direction: m.direction, topic: "", bytes: new Uint8Array(), at: m.message.ts, kind: m.message.to.kind === "group" ? "group" : "dm", outcome: m.direction === "out" ? "sent" : "decrypted", messageId: m.message.id, message: m.message, ...(m.via ? { via: m.via } : {}), history: true });
+    }
+    if (earlier.length) st.notices.push({ text: `${Math.min(earlier.length, HISTORY_ROWS)} earlier message(s) from the encrypted store. PgUp to scroll back.`, style: "gray" });
+  }
+  // Commands typed before (only /commands are kept on disk: what you write to people stays in the encrypted store).
+  const inputHistory: string[] = o.historyFile ? await readHistory(o.historyFile) : [];
+  let historyAt = inputHistory.length;
+  let draft = "";
+  const remember = (line: string) => {
+    if (/^\/(quit|exit)\b/.test(line)) return; // recalling it by accident would end the session
+    if (inputHistory.at(-1) !== line) inputHistory.push(line);
+    if (inputHistory.length > 500) inputHistory.splice(0, inputHistory.length - 500);
+    historyAt = inputHistory.length;
+    if (o.historyFile && line.startsWith("/")) void saveHistory(o.historyFile, inputHistory.filter((l) => l.startsWith("/")).slice(-200));
+  };
+
   const offs = [
     ...hosted.map((a) => a.on("wire", onWire)),
     agent.on("contact", () => void refreshNames().then(draw)),
@@ -714,6 +759,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
       st.scroll = 0;
       draw();
       if (!line.trim() || busy) return;
+      remember(line);
       busy = true;
       void exec(line)
         .catch((e) => notice((e as Error).message, "red"))
@@ -728,6 +774,13 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
       st.view = host ? (st.view === "split" ? "board" : st.view === "board" ? "agents" : "split") : st.view === "board" ? "split" : "board";
       void refreshBoard();
       if (st.view === "agents") void refreshAgents();
+    } else if (key.name === "up" && inputHistory.length) {
+      if (historyAt === inputHistory.length) draft = st.input;
+      historyAt = Math.max(0, historyAt - 1);
+      st.input = inputHistory[historyAt]!;
+    } else if (key.name === "down" && historyAt < inputHistory.length) {
+      historyAt++;
+      st.input = historyAt === inputHistory.length ? draft : inputHistory[historyAt]!;
     } else if (key.name === "pageup") st.scroll += 10;
     else if (key.name === "pagedown") st.scroll = Math.max(0, st.scroll - 10);
     else if (key.name === "escape") st.input = "";

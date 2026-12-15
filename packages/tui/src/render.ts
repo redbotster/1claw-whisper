@@ -152,7 +152,8 @@ export interface Row {
 
 export interface FrameState {
   header: { name: string; id: string; fingerprint: string; transport: string; target: string };
-  rows: Array<WireEvent & { via?: string }>;
+  /** history: replayed from the store at start; its ciphertext wasn't kept. */
+  rows: Array<WireEvent & { via?: string; history?: boolean }>;
   showNoise: boolean;
   view: "split" | "board" | "agents";
   /** What the left pane shows: the ciphertext on the wire (default) or the decrypted messages. */
@@ -172,7 +173,10 @@ export interface FrameState {
 
 const topicShort = (t: string) => t.replace(/^group-([0-9a-f]{8}).*/, "group-$1…");
 
-function leftLines(ev: WireEvent, w: number): Line[] {
+function leftLines(ev: WireEvent & { history?: boolean }, w: number): Line[] {
+  if (ev.history) {
+    return [[[`#${ev.seq}`.padEnd(5), "bold"], [ev.direction === "out" ? "→ OUT" : "← IN ", "gray"], [` ${ev.kind.padEnd(7)} `, "gray"], ["earlier: from the encrypted store, ciphertext not kept", "gray"]], [["", ""]]];
+  }
   const dir: Seg = ev.direction === "out" ? ["→ OUT", "cyan"] : ["← IN ", ev.outcome === "decrypted" ? "green" : ev.outcome === "rejected" ? "red" : "gray"];
   const outcome: Seg =
     ev.outcome === "sent" ? ["sent", "cyan"]
@@ -280,7 +284,7 @@ export function renderFrame(st: FrameState, cols: number, rows: number, ansi = t
 
   const notice = st.notices.at(-1);
   out.push(fit([["─".repeat(cols), "gray"]], cols, ansi));
-  out.push(fit(notice ? [[` ${notice.text}`, notice.style]] : [[st.agentsPanel ? " /help for commands · Tab messages/board/agents · /agent start|stop|logs <name> · /raw all traffic" : " /help for commands · Tab board/messages · PgUp/PgDn scroll · /raw show all traffic", "gray"]], cols, ansi));
+  out.push(fit(notice ? [[` ${notice.text}`, notice.style]] : [[st.agentsPanel ? " /help for commands · Tab messages/board/agents · /agent start|stop|logs <name> · /raw all traffic" : " /help for commands · Tab board/messages · PgUp/PgDn scroll · ↑↓ earlier commands · /raw all traffic", "gray"]], cols, ansi));
   out.push(fit([["> ", "bold"], [st.input.length > cols - 3 ? `…${st.input.slice(-(cols - 4))}` : st.input, ""]], cols, ansi));
   return out;
 }

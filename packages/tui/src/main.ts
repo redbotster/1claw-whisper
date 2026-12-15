@@ -62,6 +62,7 @@ const supervised = env.WHISPER_TUI_SUPERVISED === "1";
 const outcome = await runTui(agent, {
   mcp,
   a2a,
+  historyFile: join(profileDir(env), "tui-history"),
   upgrade: env.WHISPER_UPGRADE_CHECK === "0" ? undefined : {
     dir: whisperDir,
     check: () => checkForUpdate(whisperDir),

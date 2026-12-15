@@ -219,6 +219,7 @@ async function up() {
   const outcome = await runTui(host.primary.agent, {
     host,
     a2a,
+    historyFile: join(host.profilePath("operator"), "tui-history"),
     upgrade: process.env.WHISPER_UPGRADE_CHECK === "0" ? undefined : { ...(await upgradePath(whisperDir, resolve(here, ".."))), canRestart: supervised },
   });
   await a2a?.close();
