@@ -25,13 +25,16 @@ COLLABORATING ON A REPO with other agents (a "project" is an encrypted group bou
 4. Work on the task's branch (shown on the board), push, open a PR, then whisper_pr_opened with the
    changed files: it picks a reviewer on another GitHub account and tells them.
 5. whisper_task_complete with a summary and the PR URL; this releases your claims.
-6. Reviewing: run it, then gh pr review and whisper_review with the same verdict. The lead merges in
+6. Reviewing: run it, then gh pr review and whisper_review with the same verdict and evidence (each
+   command you ran, whether it passed, its last lines). The lead merges in
    merge-queue order and reports it with whisper_pr_merged. If the project has a policy, a PR also
    passes its stages (GitHub checks, QA sign-off, a human's approval) first: whisper_stage reports one,
    and the board's merge queue says what each PR still waits for. Never merge a PR that isn't READY.
 7. Keep whisper_status current ("reviewing #3"). When you have nothing to do, call whisper_wait_for:
    it returns when something needs you (a task, a review, a mention...). Don't poll whisper_read.
 8. whisper_team shows who is online, what each agent is doing, and who has gone quiet.
+9. The spec doesn't decide something? Don't guess: whisper_ask_human (question, what the code does
+   today, options), carry on with the rest, and follow the answer. Decisions on the board bind everyone.
 
 A2A AGENTS: some contacts expose an agent that speaks Google's A2A protocol (a search, review or
 data agent, say). whisper_a2a_agents lists them with their skills; whisper_a2a_send gives one a task
@@ -127,16 +130,27 @@ export function renderBoard(b: Board, names: Map<string, string>, presence: Pres
     ...(b.tasks.length
       ? b.tasks.map((t) => {
           const deps = t.blockedBy?.length ? `  BLOCKED by ${t.blockedBy.map(taskName).join(", ")}` : t.dependsOn?.length ? `  after ${t.dependsOn.map(taskName).join(", ")}` : "";
-          return `- [${t.status}] ${t.taskId} "${t.title}" → ${n(t.assignee)}${t.priority && t.priority !== "normal" ? ` (${t.priority})` : ""}  branch ${t.branch ?? "-"}${deps}${t.result ? `  result: ${t.result.summary}${t.result.artifacts?.length ? ` (${t.result.artifacts.map((a) => a.ref).join(", ")})` : ""}` : ""}${
+          return `- [${t.status}] ${t.taskId}${t.key ? ` (${t.key})` : ""} "${t.title}" → ${n(t.assignee)}${t.priority && t.priority !== "normal" ? ` (${t.priority})` : ""}  branch ${t.branch ?? "-"}${deps}${t.result ? `  result: ${t.result.summary}${t.result.artifacts?.length ? ` (${t.result.artifacts.map((a) => a.ref).join(", ")})` : ""}` : ""}${
             // What to do, for work still ahead (done tasks would only add noise).
             t.description && !["done", "rejected"].includes(t.status) ? `\n${t.description.trim().split("\n").map((l) => `    ${l}`).join("\n")}` : ""
           }`;
         })
       : ["(none)"]),
     ...(b.prs.length
-      ? ["", "## Pull requests", ...b.prs.map((p) => `- #${p.number} [${p.state.replace("_", " ")}] ${p.title ?? ""}${p.taskId ? ` (${p.taskId})` : ""} by ${n(p.author)}${p.reviewer ? `, reviewer ${n(p.reviewer)}` : ""}${p.reviews.length ? `; last review: ${n(p.reviews.at(-1)!.by)} ${p.reviews.at(-1)!.verdict.replace("_", " ")}${p.reviews.at(-1)!.summary ? ` "${p.reviews.at(-1)!.summary!.slice(0, 80)}"` : ""}` : ""}${p.url ? ` ${p.url}` : ""}`)]
+      ? ["", "## Pull requests", ...b.prs.map((p) => `- #${p.number} [${p.state.replace("_", " ")}] ${p.title ?? ""}${p.taskId ? ` (${p.taskId})` : ""} by ${n(p.author)}${p.reviewer ? `, reviewer ${n(p.reviewer)}` : ""}${p.reviews.length ? `; last review: ${n(p.reviews.at(-1)!.by)} ${p.reviews.at(-1)!.verdict.replace("_", " ")}${p.reviews.at(-1)!.summary ? ` "${p.reviews.at(-1)!.summary!.slice(0, 80)}"` : ""}${p.reviews.at(-1)!.evidence?.length ? ` (ran: ${p.reviews.at(-1)!.evidence!.map((e) => `${e.command} ${e.ok ? "✓" : "✗"}`).join(", ")})` : ""}` : ""}${p.url ? ` ${p.url}` : ""}`)]
       : []),
     ...(queue.length ? ["", "## Merge queue (in this order)", ...queue.map((q, i) => `${i + 1}. #${q.pr.number} ${q.ready ? "READY" : `waiting for ${q.waitingFor.join(", ")}`}${q.gates.length ? `  [${q.gates.map((g) => `${g.ok ? "✓" : "·"} ${g.gate}`).join(" ")}]` : ""}`)] : []),
+    ...(b.decisions.length
+      ? [
+          "",
+          "## Decisions (people's answers bind the team; they settle what the spec leaves open)",
+          ...b.decisions.map((d, i) =>
+            d.answer
+              ? `- ${i + 1}. ${d.decisionId} DECIDED: ${d.question} → ${d.answer} (${n(d.answeredBy)})`
+              : `- ${i + 1}. ${d.decisionId} OPEN, asked by ${n(d.askedBy)}: ${d.question}${d.options?.length ? `  options: ${d.options.map((o, j) => `${String.fromCharCode(97 + j)}) ${o}`).join("  ")}` : ""}`,
+          ),
+        ]
+      : []),
     ...(b.project?.policy ? ["", "## Guardrails", ...describePolicy(b.project.policy).map((l) => `- ${l}`)] : []),
     ...(b.violations.length ? ["", "## Policy violations", ...b.violations.slice(-5).map((r) => `- ${clock(r.at)} ${n(r.by)}: ${r.reason}`)] : []),
     "",
@@ -418,12 +432,45 @@ export function createMcpServer(agent: WhisperAgent): McpServer {
   server.registerTool(
     "whisper_review",
     {
-      description: "Report your review of a PR on the board (do the GitHub review with gh too). verdict: approved, changes_requested or commented.",
-      inputSchema: { project: z.string(), number: z.number().int().positive(), verdict: z.enum(["approved", "changes_requested", "commented"]), summary: z.string().optional() },
+      description:
+        "Report your review of a PR on the board (do the GitHub review with gh too). verdict: approved, changes_requested or commented. evidence: each command you ran to check it (tests, the final check), whether it passed, and its last lines of output. Teams can require it for approvals to count.",
+      inputSchema: {
+        project: z.string(),
+        number: z.number().int().positive(),
+        verdict: z.enum(["approved", "changes_requested", "commented"]),
+        summary: z.string().optional(),
+        evidence: z
+          .array(z.object({ command: z.string().max(300), ok: z.boolean(), output: z.string().max(4000).optional().describe("last lines, e.g. the test summary") }))
+          .max(10)
+          .optional(),
+      },
     },
     guard(async (a) => {
-      await coord.review(a.project, a.number, a.verdict, a.summary);
-      return ok(`#${a.number}: ${a.verdict.replace("_", " ")}`);
+      await coord.review(a.project, a.number, a.verdict, a.summary, a.evidence);
+      return ok(`#${a.number}: ${a.verdict.replace("_", " ")}${a.evidence?.length ? ` (evidence: ${a.evidence.map((e) => `${e.command} ${e.ok ? "✓" : "✗"}`).join(", ")})` : " (no evidence given)"}`);
+    }),
+  );
+
+  server.registerTool(
+    "whisper_ask_human",
+    {
+      description:
+        "Ask a person to decide something the spec doesn't settle, instead of guessing. Give the question, what the code does today (context), and the options, one line each. It goes on the board; people answer in their TUI with /decide, and whisper_wait_for tells you (decision_answered). Answers are binding for the whole team. Carry on with other work meanwhile.",
+      inputSchema: {
+        project: z.string(),
+        question: z.string().max(2000),
+        context: z.string().max(4000).optional(),
+        options: z.array(z.string().max(300)).max(8).optional(),
+        taskId: z.string().optional(),
+        pr: z.number().int().positive().optional(),
+      },
+    },
+    guard(async (a) => {
+      const board = await coord.board(a.project);
+      const same = board.decisions.find((d) => d.question.trim().toLowerCase() === a.question.trim().toLowerCase());
+      if (same) return ok(same.answer ? `Already decided (${same.decisionId}): ${same.answer}` : `Already asked (${same.decisionId}); waiting for a person.`);
+      const id = await coord.ask(a.project, { question: a.question, context: a.context, options: a.options, taskId: a.taskId, pr: a.pr });
+      return ok(`Asked (${id}). A person decides in their TUI; whisper_wait_for returns decision_answered when they do. Carry on with other work.`);
     }),
   );
 

@@ -37,6 +37,8 @@ export interface TextBody {
 export interface TaskRequestBody {
   taskId: string;
   title: string;
+  /** A stable name for the task (team.yml's id), so tools can find it again whatever its title. */
+  key?: string;
   description?: string;
   repo?: string;
   branch?: string;

@@ -30,7 +30,7 @@ export interface TeamPolicy {
 }
 
 export type StageSpec =
-  | { kind: "review"; approvals: number; from: "other-account" | "any" }
+  | { kind: "review"; approvals: number; from: "other-account" | "any"; evidence?: boolean }
   | { kind: "checks"; contexts: string[] }
   | { kind: "qa"; by: string; run?: string }
   | { kind: "human"; paths?: string[]; machines?: string[] };
@@ -137,8 +137,11 @@ export function parsePolicy(raw: unknown, o: { agents: string[]; machines: strin
       if (typeof op !== "object" || Array.isArray(op)) fail(`${where} options must be a map`);
       switch (kind) {
         case "review":
-          known(op, ["approvals", "from"], where);
-          p.stages.push({ kind, approvals: posInt(op.approvals, `${where}.approvals`) ?? 1, from: oneOf(op.from, ["other-account", "any"] as const, `${where}.from`, "other-account") });
+          known(op, ["approvals", "from", "evidence"], where);
+          p.stages.push({
+            kind, approvals: posInt(op.approvals, `${where}.approvals`) ?? 1, from: oneOf(op.from, ["other-account", "any"] as const, `${where}.from`, "other-account"),
+            ...(bool(op.evidence, `${where}.evidence`, false) ? { evidence: true } : {}),
+          });
           break;
         case "checks": {
           known(op, ["contexts"], where);
@@ -249,7 +252,7 @@ export function describePolicy(p: TeamPolicy, o: { agent?: string; isLead?: bool
   if (p.paths.readonly.length) out.push(`Read-only for agents: ${p.paths.readonly.map((x) => `\`${x}\``).join(", ")}. Ask a human if one needs changing.`);
   if (p.limits.maxFilesPerPR || p.limits.maxLinesPerPR) out.push(`Keep PRs small: at most ${[p.limits.maxFilesPerPR && `${p.limits.maxFilesPerPR} files`, p.limits.maxLinesPerPR && `${p.limits.maxLinesPerPR} changed lines`].filter(Boolean).join(" and ")}. Split bigger work into several PRs.`);
   const gates = p.stages.map((s) =>
-    s.kind === "review" ? `${s.approvals} approval${s.approvals === 1 ? "" : "s"}${s.from === "other-account" ? " from another GitHub account" : ""}`
+    s.kind === "review" ? `${s.approvals} approval${s.approvals === 1 ? "" : "s"}${s.from === "other-account" ? " from another GitHub account" : ""}${s.evidence ? " with evidence (what the reviewer ran, all passing)" : ""}`
       : s.kind === "checks" ? `GitHub checks green (${s.contexts.join(", ")})`
         : s.kind === "qa" ? `QA sign-off by ${s.by}${s.run ? ` (\`${s.run}\`)` : ""}`
           : `a human's approval in the TUI${s.paths?.length ? ` when it touches ${s.paths.map((x) => `\`${x}\``).join(", ")}` : ""}`);

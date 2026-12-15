@@ -41,6 +41,11 @@ const HOST_HELP = [
   "/invite [machine]          a new pairing code for another machine         /join <code>  pair with the lead's machine",
   "/approve <pr> [note]       pass a PR's human stage (you, not an agent)     /reject <pr> <why>  send it back",
   "/policy                    the guardrails this machine enforces, and any problems with them",
+  "/decide [n] [answer]       questions the agents asked you: list them, or answer one (a, b… picks an option)",
+  "/reopen <task> [--deps]    open a finished task again (its team.yml id or task id), --deps: and what depends on it",
+  "/reload                    git pull and apply team.yml now: new tasks, guardrails, A2A services (no restart)",
+  "/summary                   the summary of the last finished run (also: whisper watch --summary)",
+  "/a2a allow <name>          run an A2A service's command from team.yml on this machine (asked once per command)",
   "/a2a invite [name]         a code an outside whisper-a2a bridge joins to call a2a: services (or name)",
   "/a2a join <code> [agent]   let a local agent (default: this machine's first) call an outside A2A agent",
   "Messages you type go from this machine's first agent (the lead, if it runs here).",
@@ -163,6 +168,14 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
       lines.push([["", ""]], [["NEEDS YOUR APPROVAL", "bold"]]);
       for (const p of pend) lines.push([[` #${p.number} `, "cyan"], [`${p.title ?? ""} by ${p.author}`, ""], [p.also.length ? `  (also waiting for ${p.also.join("; ")})` : "  (everything else passed)", "gray"], [`  /approve ${p.number}`, "cyan"]]);
     }
+    const open = (await host.decisions().catch(() => [])).map((d, i) => ({ d, i })).filter(({ d }) => !d.answer);
+    if (open.length) {
+      lines.push([["", ""]], [["QUESTIONS FOR YOU", "bold"], ["  (answers bind the team)", "gray"]]);
+      for (const { d, i } of open) {
+        lines.push([[` ${i + 1}. `, "cyan"], [d.question, ""], [`  /decide ${i + 1} …`, "cyan"]]);
+        if (d.options?.length) lines.push([["    ", ""], [d.options.map((x, j) => `${String.fromCharCode(97 + j)}) ${x}`).join("   "), "gray"]]);
+      }
+    }
     const svcs = Object.entries(host.team.a2a ?? {});
     if (svcs.length) {
       lines.push([["", ""]], [["A2A AGENTS", "bold"], ["  (team.yml a2a:; agents call them with whisper_a2a_send)", "gray"]]);
@@ -174,6 +187,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
           [`${spec.machine.padEnd(9)} `, "gray"],
           [here ? `${spec.url}  ` : "served elsewhere  ", here ? "" : "gray"],
           [here ? `${here.calls} call${here.calls === 1 ? "" : "s"}${here.last ? `, last by ${here.last.by} ${ago(here.last.at)} ago` : ""}` : "", "gray"],
+          [here?.why ? `  ${here.why}` : "", "yellow"],
         ]);
       }
     }
@@ -434,6 +448,14 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
         ].join("\n"),
       );
     }
+    if (sub === "allow") {
+      if (!host) throw new Error("/a2a allow is for whisper up (team.yml a2a: services with a command)");
+      if (!args[1]) throw new Error("usage: /a2a allow <name>");
+      const cmd = host.services.get(args[1])?.spec.command;
+      notice(`allowed: ${args[1]} runs \`${cmd ?? "?"}\` on this machine from now on (asked again if team.yml changes it)`, "green");
+      await host.allowServiceCommand(args[1]);
+      return refreshAgents();
+    }
     if (sub === "expose") {
       if (!args[1]) throw new Error("usage: /a2a expose <url> [verified|any|alice,bob]");
       await a.setExpose({ url: args[1], allow: parseAllowArg(args[2]) });
@@ -611,6 +633,57 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
         const open = gates.filter((g) => !g.ok);
         notice(cmd === "/approve" ? `#${n} approved by you. ${open.length ? `Still waiting for: ${open.map((g) => g.detail).join("; ")}` : "Ready to merge: the lead merges it next."}` : `#${n} sent back to its author: ${note}`, cmd === "/approve" ? "green" : "yellow");
         return refreshAgents();
+      }
+      case "/decide": {
+        if (!host) throw new Error("/decide is for whisper up");
+        const all = await host.decisions();
+        if (!args.length) {
+          if (!all.length) return notice("No questions from the agents yet. They ask with whisper_ask_human when the spec doesn't decide something.", "gray");
+          leaveAlt();
+          return pressEnter(
+            [
+              "",
+              "\x1b[1mQuestions the agents asked\x1b[0m (your answers bind the whole team)",
+              "",
+              ...all.flatMap((d, i) => [
+                `${d.answer ? "\x1b[32m✓\x1b[0m" : "\x1b[36m?\x1b[0m"} ${i + 1}. ${d.question}  \x1b[2m(${d.decisionId}, from ${st.names(d.askedBy)})\x1b[0m`,
+                ...(d.context ? d.context.split("\n").map((l) => `     ${l}`) : []),
+                ...(d.options ?? []).map((x, j) => `     ${String.fromCharCode(97 + j)}) ${x}`),
+                d.answer ? `     → \x1b[1m${d.answer}\x1b[0m (${st.names(d.answeredBy ?? "")})` : `     /decide ${i + 1} ${d.options?.length ? "a" : "<your answer>"}`,
+                "",
+              ]),
+            ].join("\n"),
+          );
+        }
+        if (args.length < 2) throw new Error("usage: /decide <n> <a|b|…|your answer in words>");
+        const d = await host.decide(args[0]!, args.slice(1).join(" "));
+        notice(`decided ${d.decisionId}: ${d.answer}. The agents are told; it binds the team. If it changes the spec, add it to the spec file too.`, "green");
+        return refreshAgents();
+      }
+      case "/reopen": {
+        if (!host) throw new Error("/reopen is for whisper up");
+        const deps = args.includes("--deps");
+        const ref = args.filter((a) => a !== "--deps").join(" ");
+        if (!ref) throw new Error("usage: /reopen <task: team.yml id, task id or title> [--deps]");
+        const ids = await host.reopen(ref, { dependents: deps, note: "reopened by a person" });
+        notice(`reopened ${ids.join(", ")}: the assignees start on ${ids.length > 1 ? "them" : "it"} again`, "green");
+        return refreshAgents();
+      }
+      case "/reload": {
+        if (!host) throw new Error("/reload is for whisper up");
+        notice("pulling and reading team.yml…", "gray");
+        const changes = await host.reloadFromDisk();
+        notice(`team.yml applied: ${changes.join("; ")}`, "green");
+        return refreshAgents();
+      }
+      case "/summary": {
+        if (!host) throw new Error("/summary is for whisper up");
+        const { readdir, readFile: rf } = await import("node:fs/promises");
+        const dir = join(host.o.repoDir, ".whisper", "logs");
+        const last = (await readdir(dir).catch(() => [] as string[])).filter((f) => /^summary-.*\.md$/.test(f)).sort().at(-1);
+        if (!last) return notice("No finished run yet: the summary is written when every task is done.", "gray");
+        leaveAlt();
+        return pressEnter(`\n${await rf(join(dir, last), "utf8")}\n(${join(dir, last)})`);
       }
       case "/policy": {
         if (!host) throw new Error("/policy is for whisper up");

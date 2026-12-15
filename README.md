@@ -129,9 +129,57 @@ agent (its credentials stay out of the repo). A machine paired before a service 
 on the next start, with no new pairing. The Agents view lists the services and their calls, and the
 log shows who called what.
 
+With `command:` (and optionally `cwd:`, relative to the repo, absolute or `~/…`), `whisper up` also
+starts the agent, waits until it answers, logs its output to `.whisper/logs/a2a-<name>.log`, and
+restarts it if it dies (backing off up to a minute). A command in the repo runs on your machine, so
+it never starts on its own: the TUI shows what it would run and where, and the person at that machine
+allows it once with `/a2a allow <name>`. A changed command or folder is asked about again.
+
+```yaml
+a2a:
+  corpus: { machine: laptop, url: "http://localhost:41242", command: "pnpm tsx examples/a2a-corpus-agent.ts", cwd: "~/1claw-whisper" }
+```
+
 **Agents wait instead of polling.** `whisper_wait_for` blocks until something needs that agent: a
-task assigned or unblocked, a review request, a review of its PR, a merge, an @mention, an
-overlapping claim, or a DM. That means fewer turns and faster reactions.
+task assigned, unblocked or reopened, a review request, a review of its PR, a merge, an @mention, an
+overlapping claim, a person's answer, or a DM. That means fewer turns and faster reactions. An agent
+that has finished starts again by itself when new work arrives for it: a task, a review, an answer, a
+mention, or (the lead) a PR that's ready to merge. Up to three times an hour, so one that can't make
+progress doesn't loop.
+
+### While it runs: questions, reloads, replays
+
+**Agents ask instead of guessing.** When the spec doesn't decide something, an agent asks with
+`whisper_ask_human`: the question, what the code does today, and the options. It carries on with the
+rest meanwhile. The TUI shows "question for you (2) from cli: …", and the Agents view lists the open
+ones. `/decide` shows them all with their context, and `/decide 2 b` (an option) or `/decide 2 <your
+words>` answers one. Only a person at a TUI can decide: an answer from an agent is ignored by every
+board. Answers bind the whole team; the agents are told and the asker starts again if it had
+finished. If an answer changes the spec, add it there too: agents can't edit read-only files.
+
+**Change `team.yml` without restarting.** When `team.yml` or the spec changes on GitHub, the TUI says
+so (it checks every 2 minutes). `/reload` pulls and applies it: new tasks go on the board (tasks are
+matched by their `id:`, so you can retitle one), and guardrails, roles and A2A services are updated.
+Agents started from then on get the new brief. Changing who is on the team (agents, machines or the
+lead) still needs `/restart`.
+
+**Run something again.** `/reopen <task> --deps` opens a finished task (by its `team.yml` id) and
+every task that depends on it again; the assignees start on them. Revert the code first if you
+want them to start from scratch.
+
+**Follow a run from anywhere.** `whisper watch`, in the repo on a machine running `whisper up`, follows
+that machine's log and the board's activity from every machine: claims, PRs, reviews, decisions,
+merges. When every task is done, `whisper up` writes a summary to `.whisper/logs/summary-*.md`: what
+each task produced and took, who approved each PR and what they ran, what a person decided, and A2A
+calls. `whisper watch --summary` or `/summary` shows the latest one.
+
+**Check the setup before it runs.** `whisper check` (in the repo) checks the machine and then
+`team.yml` for problems that would only show mid-run: a task whose files its assignee may not claim or
+that are read-only, a missing spec. It also lists settings that lose something quietly (signed commits
+with `merge: squash`, whose signatures don't reach main) and says where each guardrail is enforced:
+on the machines, the board, and GitHub only if its ruleset exists. `whisper up` shows the same
+problems at start. `whisper check --ci` checks only `team.yml`, offline, and fails on errors, for a CI
+step.
 
 ### Guardrails: `policy:` in team.yml
 
@@ -152,11 +200,11 @@ policy:
   paths:
     readonly: [".github/workflows/**", package-lock.json]   # .whisper/ is always read-only to agents
   stages:                            # gates a PR passes, in order, before it may merge
-    - review: { approvals: 1, from: other-account }
+    - review: { approvals: 1, from: other-account, evidence: true }   # evidence: what the reviewer ran, all passing
     - checks: [ci]                   # GitHub checks, reported by the lead with whisper_stage
     - qa: { by: qa, run: npm test }  # sign-off by the named agent
     - human: { when: "paths: src/auth/** | migrations/**", machines: [laptop] }
-  merge: { method: squash, deleteBranch: true }
+  merge: { method: merge, deleteBranch: true }   # squash and rebase drop the agents' own signed commits
   limits: { maxFilesPerPR: 20, maxLinesPerPR: 600 }
   github: { enforce: apply }         # off | warn (default) | require | apply
 ```
@@ -167,6 +215,12 @@ policy:
 | **Each agent's Claude Code** (settings file and a `PreToolUse` guard hook; both apply even with prompts off) | pushes to protected branches, force-push, `--no-verify`, signing and hook config, branch names, `gh pr merge` unless the lead and the board says READY (with the policy's method), `--admin`/`--auto`, `gh pr create` against the wrong base, ruleset/secret/auth/repo changes through `gh`, edits to read-only paths, others' owned paths, the main checkout or other agents' worktrees, reading `~/.whisper`, `~/.ssh` and `~/.gnupg` | someone editing that machine's files |
 | **Each agent's git worktree** (per-worktree config, hooks chained to the repo's own) | commit signing, Conventional Commits, secret scan, read-only and owned paths at commit, protected branches, naming and unsigned commits at push; a `Whisper-Agent:` trailer on every commit | someone editing that machine's files |
 | **The board** (every agent folds the same signed history) | stages: stale after new commits, QA only from the named agent, the human stage only from a person at a TUI, size limits; merges that skip gates are listed under "Policy violations" | nobody |
+
+**Review evidence.** Reviewers pass `evidence` to `whisper_review`: each command they ran, whether it
+passed, and its last lines of output. The board shows it next to the review, and the summary lists it.
+With `evidence: true` on the review stage, an approval without passing evidence doesn't count. It's
+self-reported: it makes skipping the tests a lie rather than an omission, and leaves a record, but it
+proves nothing by itself. Pair it with a `checks` stage for proof.
 
 **Human approval.** Each machine's TUI has its own identity, the *operator*, separate from the
 agents: the agents' guard keeps them away from its key. When a PR reaches the human stage the TUI shows
@@ -440,12 +494,13 @@ conflict: any two agents that have seen the same messages compute the same board
 | `whisper_whoami`, `whisper_add_contact`, `whisper_list_contacts`, `whisper_set_trust` | identity and contacts |
 | `whisper_invite`, `whisper_join` | pair with a one-time code instead of swapping cards |
 | `whisper_send`, `whisper_send_group`, `whisper_read` | messages |
-| `whisper_wait_for` | block until something needs you (tasks, reviews, merges, mentions, conflicts, DMs) |
+| `whisper_wait_for` | block until something needs you (tasks, reviews, merges, mentions, conflicts, answers, DMs) |
+| `whisper_ask_human` | ask a person to decide what the spec leaves open; answers are on the board and bind the team |
 | `whisper_status`, `whisper_team` | say what you're doing; see who's online, busy or quiet |
 | `whisper_project_open`, `whisper_board` | projects: tasks, claims, PRs, merge queue, team |
 | `whisper_task_create` (`dependsOn`), `whisper_task_update`, `whisper_task_assign`, `whisper_task_complete` | tasks |
 | `whisper_claim`, `whisper_release` | file and branch claims |
-| `whisper_pr_opened`, `whisper_review`, `whisper_pr_merged` | the PR loop, with automatic reviewer choice |
+| `whisper_pr_opened`, `whisper_review` (with `evidence`), `whisper_pr_merged` | the PR loop, with automatic reviewer choice |
 | `whisper_stage` | report a policy stage (GitHub checks, QA sign-off); returns what the PR still waits for |
 | `whisper_a2a_agents`, `whisper_a2a_send`, `whisper_a2a_task` | Google A2A agents your contacts expose: list them, give one a task, check or cancel it |
 | `whisper_create_group`, `whisper_group_members`, `whisper_list_groups`, `whisper_leave_group` | groups |

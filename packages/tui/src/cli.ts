@@ -32,7 +32,7 @@ function parseArgs(argv: string[]) {
     if (a.startsWith("--")) {
       const [k, v] = a.slice(2).split("=", 2) as [string, string | undefined];
       if (v !== undefined) flags[k] = v;
-      else if (argv[i + 1] && !argv[i + 1]!.startsWith("--") && !["no-start", "help", "check", "no-worktrees"].includes(k)) flags[k] = argv[++i]!;
+      else if (argv[i + 1] && !argv[i + 1]!.startsWith("--") && !["no-start", "help", "check", "no-worktrees", "ci", "summary", "all"].includes(k)) flags[k] = argv[++i]!;
       else flags[k] = true;
     } else rest.push(a);
   }
@@ -50,8 +50,13 @@ const USAGE = `whisper: encrypted agent-to-agent coordination
   whisper policy [show|check|apply] [--repo owner/name]
       show: the guardrails in team.yml, check: whether GitHub enforces them,
       apply: create or update the repo's "whisper" ruleset (needs admin)
+  whisper check [--ci]          diagnose this machine (Node, Logos, profile) and, in a repo, its team.yml:
+      problems that would only show mid-run, and where each guardrail is enforced.
+      --ci: only team.yml, offline; exits 1 on errors (for a GitHub Actions step)
+  whisper watch [--summary] [--all]
+      follow a running whisper up from another terminal: this machine's log and the board's
+      activity from every machine. --summary: the last finished run's summary
   whisper tui                   the TUI for one identity (WHISPER_PROFILE=...)
-  whisper check                 diagnose this machine (Node, Logos, profile)
 `;
 
 const { flags, rest } = parseArgs(process.argv.slice(2));
@@ -186,6 +191,12 @@ async function up() {
       const r = await githubGuardrails(slug, team, { apply: p.github.enforce === "apply" && isLeadMachine });
       if (!r.ok && p.github.enforce === "require") check(false, "GitHub enforces the policy (github.enforce: require)", "whisper policy apply (repo admin), or set github.enforce: warn");
     }
+  }
+  {
+    const { checkTeam, formatChecks } = await import("./teamcheck.js");
+    const items = checkTeam(root, team).filter((i) => i.level === "error" || i.level === "warn");
+    for (const l of formatChecks(items, !!color)) say(l);
+    bad += items.filter((i) => i.level === "error").length;
   }
   if (bad) die(`${bad} problem${bad > 1 ? "s" : ""} above`, "fix them and run whisper up again (or --no-start to just pair and watch)");
   if (flags.check) {
@@ -325,6 +336,90 @@ async function policy() {
   die(`unknown: whisper policy ${sub}`, "whisper policy show | check | apply");
 }
 
+/** whisper check: this machine (doctor), then the team file of the repo here, if any. */
+async function checkCmd() {
+  const repo = await repoHere(process.env.INIT_CWD ?? process.cwd());
+  const teamFile = repo && join(repo.root, ".whisper", "team.yml");
+  const { checkTeam, formatChecks } = await import("./teamcheck.js");
+  const teamPart = async () => {
+    if (!teamFile || !existsSync(teamFile)) {
+      if (flags.ci) die("no .whisper/team.yml here");
+      return 0;
+    }
+    say(c("1", `team.yml (${repo!.slug ?? repo!.root})`));
+    let team: TeamSpec;
+    try {
+      team = parseTeam(await readFile(teamFile, "utf8"), teamFile);
+    } catch (e) {
+      say(`  ${c("31", "✗")} ${(e as Error).message}`);
+      return 1;
+    }
+    const items = checkTeam(repo!.root, team);
+    for (const l of formatChecks(items, !!color)) say(l);
+    const errors = items.filter((i) => i.level === "error").length;
+    say(errors ? c("31", `${errors} error${errors > 1 ? "s" : ""}`) : c("32", "team.yml: no errors"));
+    return errors;
+  };
+  if (flags.ci) process.exit((await teamPart()) ? 1 : 0);
+  const doctor = await new Promise<number>((res) => spawn(process.execPath, [join(here, "doctor.js"), ...rest], { stdio: "inherit" }).on("exit", (code) => res(code ?? 0)));
+  say("");
+  const errors = await teamPart();
+  process.exit(doctor || errors ? 1 : 0);
+}
+
+/** whisper watch: follows .whisper/logs/timeline.jsonl that whisper up writes. */
+async function watch() {
+  const repo = await repoHere(process.env.INIT_CWD ?? process.cwd());
+  const dir = typeof flags.dir === "string" ? flags.dir : repo?.root ?? (typeof flags.repo === "string" ? join(homedir(), basename(flags.repo)) : undefined);
+  if (!dir) die("not in a repo", "run it inside the repo whisper up runs for (or --repo owner/name)");
+  const logs = join(dir!, ".whisper", "logs");
+  const { readdir, stat, open } = await import("node:fs/promises");
+  if (flags.summary) {
+    const last = (await readdir(logs).catch(() => [] as string[])).filter((f) => /^summary-.*\.md$/.test(f)).sort().at(-1);
+    if (!last) die("no finished run yet", "the summary is written when every task on the board is done");
+    process.stdout.write(await readFile(join(logs, last!), "utf8"));
+    return;
+  }
+  const file = join(logs, "timeline.jsonl");
+  if (!existsSync(file)) die(`nothing to watch: ${file} doesn't exist`, "start whisper up for this repo first (on this machine)");
+  const time = (t: number) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const tone: Record<string, string> = { good: "32", warn: "33", bad: "31", info: "0" };
+  const show = (line: string) => {
+    let e: { at: number; kind: string; level?: string; text?: string; by?: string; machine?: string; file?: string };
+    try {
+      e = JSON.parse(line);
+    } catch {
+      return;
+    }
+    const t = c("2", time(e.at));
+    if (e.kind === "board") process.stdout.write(`${t} ${c("36", "▸")} ${c("1", e.by ?? "?")}: ${e.text}\n`);
+    else if (e.kind === "summary") process.stdout.write(`${t} ${c("32", "■ run finished:")} whisper watch --summary  (${e.file})\n`);
+    else if (e.kind === "start") process.stdout.write(`${t} ${c("35", "●")} ${e.text}\n`);
+    else process.stdout.write(`${t} ${c("2", e.machine ?? "")} ${c(tone[e.level ?? "info"] ?? "0", e.text ?? "")}\n`);
+  };
+  const text = await readFile(file, "utf8");
+  const lines = text.split("\n").filter(Boolean);
+  for (const l of flags.all ? lines : lines.slice(-40)) show(l);
+  say(c("2", `— following ${file} (Ctrl-C to stop)`));
+  let pos = (await stat(file)).size;
+  let partial = "";
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 500));
+    const size = (await stat(file).catch(() => ({ size: pos }))).size;
+    if (size < pos) pos = 0; // rotated
+    if (size === pos) continue;
+    const fh = await open(file, "r");
+    const buf = Buffer.alloc(size - pos);
+    await fh.read(buf, 0, buf.length, pos);
+    await fh.close();
+    pos = size;
+    const chunk = partial + buf.toString("utf8");
+    const parts = chunk.split("\n");
+    partial = parts.pop() ?? "";
+    for (const l of parts) if (l.trim()) show(l);
+  }
+}
+
 function passthrough(file: string) {
   const p = spawn(process.execPath, [join(here, file), ...rest], { stdio: "inherit" });
   p.on("exit", (code) => process.exit(code ?? 0));
@@ -351,7 +446,10 @@ switch (cmd) {
     passthrough("bin.js");
     break;
   case "check":
-    passthrough("doctor.js");
+    await checkCmd();
+    break;
+  case "watch":
+    await watch();
     break;
   case "help":
   case "--help":

@@ -25,6 +25,12 @@ export const CoordinationTypes = {
   PrMerged: "pr.merged",
   /** A policy stage (checks, qa, human) passed or failed for a PR. */
   StageResult: "stage.result",
+  /** A finished task is open again (lead, its creator, or a person at a TUI). */
+  TaskReopen: "task.reopen",
+  /** An agent asks a person to decide something the spec leaves open. */
+  DecisionAsk: "decision.ask",
+  /** A person at a TUI decides. The answer binds the whole team. */
+  DecisionAnswer: "decision.answer",
 } as const;
 
 /** What a team member may do beyond the basics (claim their own paths, work their tasks, comment). */
@@ -100,6 +106,46 @@ export interface ReviewResultBody {
   number: number;
   verdict: ReviewVerdict;
   summary?: string;
+  /** What the reviewer ran and how it went (e.g. npm test). Self-reported. */
+  evidence?: ReviewEvidence[];
+}
+
+export interface ReviewEvidence {
+  command: string;
+  ok: boolean;
+  /** The last lines of output, e.g. "# pass 76 / # fail 0". */
+  output?: string;
+}
+
+export interface TaskReopenBody {
+  taskId: string;
+  note?: string;
+}
+
+export interface DecisionAskBody {
+  decisionId: string;
+  question: string;
+  /** What the code does today, where it comes from, why it matters. */
+  context?: string;
+  options?: string[];
+  taskId?: string;
+  pr?: number;
+}
+
+export interface DecisionAnswerBody {
+  decisionId: string;
+  answer: string;
+  /** Index into the question's options, when the answer picked one. */
+  option?: number;
+}
+
+export interface BoardDecision extends DecisionAskBody {
+  askedBy: string;
+  askedAt: number;
+  answer?: string;
+  option?: number;
+  answeredBy?: string;
+  answeredAt?: number;
 }
 
 export interface PrMergedBody {
@@ -124,6 +170,8 @@ export interface ReleaseBody {
 export interface BoardTask {
   taskId: string;
   title: string;
+  /** team.yml's id for the task, when it came from there. */
+  key?: string;
   description?: string;
   status: "open" | TaskStatus;
   assignee?: string;
@@ -150,7 +198,7 @@ export interface BoardPr {
   author: string;
   reviewer?: string;
   state: "open" | "approved" | "changes_requested" | "merged";
-  reviews: Array<{ by: string; at: number; verdict: ReviewVerdict; summary?: string }>;
+  reviews: Array<{ by: string; at: number; verdict: ReviewVerdict; summary?: string; evidence?: ReviewEvidence[] }>;
   openedAt: number;
   updatedAt: number;
   mergedBy?: string;
@@ -207,6 +255,8 @@ export interface Board {
   /** PRs merged before their policy gates passed (merges happen on GitHub; the board records the breach). */
   violations: BoardRejection[];
   activity: Array<{ at: number; by: string; type: string; summary: string }>;
+  /** Questions for a person, open and answered, oldest first. Answers bind the team. */
+  decisions: BoardDecision[];
 }
 
 /** Whether `agentId` may do `perm` on this board. Without a team, everyone may do everything. */
@@ -269,13 +319,24 @@ export function prGates(board: Pick<Board, "project" | "lead" | "tasks" | "prs">
     if (st.kind === "review") {
       const author = team[pr.author];
       // Each reviewer's latest verdict since the last push counts.
-      const latest = new Map<string, ReviewVerdict>();
-      for (const r of pr.reviews) if (r.at >= pr.pushedAt && r.verdict !== "commented") latest.set(r.by, r.verdict);
-      const blocked = [...latest].filter(([, v]) => v === "changes_requested").map(([by]) => name(by));
-      const approvers = [...latest].filter(([by, v]) => v === "approved" && (st.from === "any" || !author?.github || !team[by]?.github || team[by]!.github!.toLowerCase() !== author.github.toLowerCase()));
+      const latest = new Map<string, BoardPr["reviews"][number]>();
+      for (const r of pr.reviews) if (r.at >= pr.pushedAt && r.verdict !== "commented") latest.set(r.by, r);
+      const blocked = [...latest].filter(([, r]) => r.verdict === "changes_requested").map(([by]) => name(by));
+      const otherAccount = (by: string) => st.from === "any" || !author?.github || !team[by]?.github || team[by]!.github!.toLowerCase() !== author.github.toLowerCase();
+      const approved = [...latest].filter(([by, r]) => r.verdict === "approved" && otherAccount(by));
+      // With evidence required, an approval counts only with what was run, all of it passing.
+      const proven = (r: BoardPr["reviews"][number]) => !st.evidence || (!!r.evidence?.length && r.evidence.every((e) => e.ok));
+      const approvers = approved.filter(([, r]) => proven(r));
+      const unproven = approved.filter(([, r]) => !proven(r)).map(([by]) => name(by));
       const need = Math.max(st.approvals, policy ? 0 : 1);
       if (blocked.length) gates.push({ gate: "review", ok: false, detail: `changes requested by ${blocked.join(", ")}`, who: pr.author });
-      else gates.push({ gate: "review", ok: approvers.length >= need, detail: approvers.length >= need ? `approved by ${approvers.map(([by]) => name(by)).join(", ") || "nobody needed"}` : `${need - approvers.length} more approval${need - approvers.length === 1 ? "" : "s"}${st.from === "other-account" ? " (another GitHub account)" : ""}`, who: pr.reviewer });
+      else gates.push({
+        gate: "review", ok: approvers.length >= need,
+        detail: approvers.length >= need
+          ? `approved by ${approvers.map(([by]) => name(by)).join(", ") || "nobody needed"}`
+          : `${need - approvers.length} more approval${need - approvers.length === 1 ? "" : "s"}${st.from === "other-account" ? " (another GitHub account)" : ""}${unproven.length ? `; ${unproven.join(", ")} approved without evidence (whisper_review with evidence: what you ran and how it went)` : st.evidence ? ", with evidence" : ""}`,
+        who: pr.reviewer,
+      });
     } else if (st.kind === "checks") {
       const r = stageOf(pr, "checks", () => true);
       gates.push({ gate: "checks", ok: !!r?.ok, detail: r ? (r.ok ? `checks green (${st.contexts.join(", ")})` : `checks failing: ${r.summary ?? st.contexts.join(", ")}`) : `checks ${st.contexts.join(", ")} not reported green yet (\`gh pr checks ${pr.number}\`, then whisper_stage)`, who: board.lead });
@@ -344,7 +405,8 @@ const order = (a: { at: number; messageId: string }, b: { at: number; messageId:
 
 /** Folds group history into a board. Pure: same messages in, same board out. */
 export function foldBoard(group: GroupInfo, history: StoredMessage[], now = Date.now()): Board {
-  const board: Board = { groupId: group.id, name: group.name, members: group.members, tasks: [], claims: [], superseded: [], prs: [], rejected: [], violations: [], activity: [] };
+  const board: Board = { groupId: group.id, name: group.name, members: group.members, tasks: [], claims: [], superseded: [], prs: [], rejected: [], violations: [], activity: [], decisions: [] };
+  const decisions = new Map<string, BoardDecision>();
   const prs = new Map<number, BoardPr>();
   let owner: string | undefined;
   const reject = (s: StoredMessage, reason: string) => board.rejected.push({ by: s.message.from, at: s.message.ts, type: s.message.type, reason });
@@ -380,7 +442,7 @@ export function foldBoard(group: GroupInfo, history: StoredMessage[], now = Date
           break;
         }
         tasks.set(b.taskId, {
-          taskId: b.taskId, title: b.title, description: b.description, status: "open", assignee: b.assignee,
+          taskId: b.taskId, title: b.title, key: typeof b.key === "string" ? b.key : undefined, description: b.description, status: "open", assignee: b.assignee,
           createdBy: m.from, createdAt: m.ts, updatedAt: m.ts, branch: b.branch, files: b.files, priority: b.priority,
           dependsOn: Array.isArray(b.dependsOn) ? b.dependsOn.filter((d) => typeof d === "string") : undefined, notes: [],
         });
@@ -468,7 +530,13 @@ export function foldBoard(group: GroupInfo, history: StoredMessage[], now = Date
           reject(s, `not allowed to review #${b.number}`);
           break;
         }
-        pr.reviews.push({ by: m.from, at: m.ts, verdict: b.verdict, summary: b.summary });
+        const evidence = Array.isArray(b.evidence)
+          ? b.evidence
+              .filter((e) => e && typeof e.command === "string" && typeof e.ok === "boolean")
+              .slice(0, 10)
+              .map((e) => ({ command: e.command.slice(0, 300), ok: e.ok, ...(typeof e.output === "string" ? { output: e.output.slice(-800) } : {}) }))
+          : undefined;
+        pr.reviews.push({ by: m.from, at: m.ts, verdict: b.verdict, summary: b.summary, ...(evidence?.length ? { evidence } : {}) });
         if (pr.state !== "merged" && b.verdict !== "commented") pr.state = b.verdict;
         pr.updatedAt = m.ts;
         act(s, `#${b.number} ${b.verdict.replace("_", " ")}${b.summary ? `: ${b.summary}` : ""}`);
@@ -520,6 +588,54 @@ export function foldBoard(group: GroupInfo, history: StoredMessage[], now = Date
         act(s, `#${b.number} ${b.stage} ${b.ok ? "passed" : "failed"}${b.summary ? `: ${b.summary}` : ""}`);
         break;
       }
+      case CoordinationTypes.TaskReopen: {
+        const b = body as unknown as TaskReopenBody;
+        const t = tasks.get(b.taskId);
+        if (!t) break;
+        if (m.from !== t.createdBy && m.from !== board.lead && !board.project?.team?.[m.from]?.operator) {
+          reject(s, `only the lead, the task's creator or a person can reopen ${b.taskId}`);
+          break;
+        }
+        t.status = "open";
+        t.result = undefined;
+        t.updatedAt = m.ts;
+        t.notes.push({ by: m.from, at: m.ts, status: "reopened", note: b.note });
+        act(s, `${b.taskId} reopened${b.note ? `: ${b.note}` : ""}`);
+        break;
+      }
+      case CoordinationTypes.DecisionAsk: {
+        const b = body as unknown as DecisionAskBody;
+        if (typeof b.decisionId !== "string" || typeof b.question !== "string" || decisions.has(b.decisionId)) break;
+        if (board.project?.team && !board.project.team[m.from]) {
+          reject(s, "not on the team: can't ask for decisions");
+          break;
+        }
+        decisions.set(b.decisionId, {
+          decisionId: b.decisionId, question: b.question.slice(0, 2000),
+          ...(typeof b.context === "string" ? { context: b.context.slice(0, 4000) } : {}),
+          ...(Array.isArray(b.options) ? { options: b.options.filter((x) => typeof x === "string").slice(0, 8).map((x) => x.slice(0, 300)) } : {}),
+          ...(typeof b.taskId === "string" ? { taskId: b.taskId } : {}),
+          ...(Number.isInteger(b.pr) ? { pr: b.pr } : {}),
+          askedBy: m.from, askedAt: m.ts,
+        });
+        act(s, `asks a person (${b.decisionId}): ${b.question.slice(0, 120)}`);
+        break;
+      }
+      case CoordinationTypes.DecisionAnswer: {
+        const b = body as unknown as DecisionAnswerBody;
+        const d = decisions.get(b.decisionId);
+        if (!d || typeof b.answer !== "string" || !b.answer.trim()) break;
+        const team = board.project?.team ?? {};
+        const hasOperators = Object.values(team).some((x) => x.operator);
+        // People decide. Without a person on the team (no TUI operators), the lead does.
+        if (hasOperators ? !team[m.from]?.operator : board.project?.team && m.from !== board.lead) {
+          reject(s, `only a person at a TUI can decide ${b.decisionId}`);
+          break;
+        }
+        Object.assign(d, { answer: b.answer.slice(0, 2000), option: Number.isInteger(b.option) ? b.option : undefined, answeredBy: m.from, answeredAt: m.ts });
+        act(s, `decided ${b.decisionId}: ${b.answer.slice(0, 120)}`);
+        break;
+      }
       case CoordinationTypes.Claim: {
         const b = body as unknown as ClaimBody;
         if (typeof b.claimId !== "string" || !Array.isArray(b.paths)) break;
@@ -559,6 +675,7 @@ export function foldBoard(group: GroupInfo, history: StoredMessage[], now = Date
     if (open.length) t.blockedBy = open;
   }
   board.prs = [...prs.values()].sort((a, b) => a.number - b.number);
+  board.decisions = [...decisions.values()].sort((a, b) => a.askedAt - b.askedAt);
   board.activity = board.activity.slice(-50);
   return board;
 }
@@ -575,10 +692,11 @@ export type WaitEventKind =
   | "pr_merged"
   | "mention"
   | "claim_conflict"
+  | "decision_answered"
   | "dm"
   | "message";
 export const WAIT_EVENT_KINDS: readonly WaitEventKind[] = [
-  "task_assigned", "task_unblocked", "review_requested", "review_result", "stage_needed", "pr_merged", "mention", "claim_conflict", "dm", "message",
+  "task_assigned", "task_unblocked", "review_requested", "review_result", "stage_needed", "pr_merged", "mention", "claim_conflict", "decision_answered", "dm", "message",
 ];
 /** What waitFor watches when no kinds are given: everything that usually needs action. */
 export const DEFAULT_WAIT_KINDS: readonly WaitEventKind[] = WAIT_EVENT_KINDS.filter((k) => k !== "message");
@@ -661,7 +779,7 @@ export class Coordinator {
     return foldBoard(g, history);
   }
 
-  async createTask(projectRef: string, t: { title: string; description?: string; assignee?: string; files?: string[]; branch?: string; priority?: TaskRequestBody["priority"]; dependsOn?: string[] }) {
+  async createTask(projectRef: string, t: { title: string; key?: string; description?: string; assignee?: string; files?: string[]; branch?: string; priority?: TaskRequestBody["priority"]; dependsOn?: string[] }) {
     const g = await this.group(projectRef);
     const board = await this.board(g.id);
     if (!can(board, this.agent.id, "create-task")) throw new WhisperError("NOT_AN_ADMIN", "your role can't create tasks; ask the lead");
@@ -670,7 +788,7 @@ export class Coordinator {
     const assignee = t.assignee ? await this.resolve(t.assignee) : undefined;
     const assigneeName = assignee ? board.project?.team?.[assignee]?.name : undefined;
     const branch = t.branch ?? (assigneeName || !board.project?.policy?.branches.name ? branchFor(board.project?.policy, assigneeName ?? "agent", taskId) : undefined);
-    await this.agent.sendGroup(g.id, MessageTypes.TaskRequest, { taskId, title: t.title, description: t.description, files: t.files, branch, priority: t.priority, assignee, dependsOn: t.dependsOn?.length ? t.dependsOn : undefined } satisfies TaskRequestBody, { thread: taskId });
+    await this.agent.sendGroup(g.id, MessageTypes.TaskRequest, { taskId, title: t.title, ...(t.key ? { key: t.key } : {}), description: t.description, files: t.files, branch, priority: t.priority, assignee, dependsOn: t.dependsOn?.length ? t.dependsOn : undefined } satisfies TaskRequestBody, { thread: taskId });
     return { taskId, branch };
   }
 
@@ -693,6 +811,54 @@ export class Coordinator {
       throw new WhisperError("NOT_AN_ADMIN", `task ${taskId} is assigned to someone else`);
     }
     await this.agent.sendGroup<TaskUpdateBody>(g.id, MessageTypes.TaskUpdate, { taskId, status, note }, { thread: taskId });
+  }
+
+  /**
+   * Opens a finished task again, and with `dependents` every task that depends on it (transitively),
+   * so a piece of work can be redone. Lead, the task's creator, or a person at a TUI. `ref` is a task id or key.
+   */
+  async reopenTask(projectRef: string, ref: string, o: { note?: string; dependents?: boolean } = {}): Promise<string[]> {
+    const g = await this.group(projectRef);
+    const board = await this.board(g.id);
+    const task = board.tasks.find((t) => t.taskId === ref || t.key === ref) ?? board.tasks.find((t) => t.title === ref);
+    if (!task) throw new WhisperError("MALFORMED", `unknown task ${ref}`);
+    const me = this.agent.id;
+    if (task.createdBy !== me && board.lead !== me && !board.project?.team?.[me]?.operator) throw new WhisperError("NOT_AN_ADMIN", "only the lead, the task's creator or a person can reopen it");
+    const ids = [task.taskId];
+    if (o.dependents) {
+      for (let i = 0; i < ids.length; i++) for (const t of board.tasks) if (t.dependsOn?.includes(ids[i]!) && !ids.includes(t.taskId)) ids.push(t.taskId);
+    }
+    for (const id of ids) await this.agent.sendGroup<TaskReopenBody>(g.id, CoordinationTypes.TaskReopen, { taskId: id, note: o.note }, { thread: id });
+    return ids;
+  }
+
+  /** Asks a person to decide something (the spec is silent or ambiguous). Returns the decision id. */
+  async ask(projectRef: string, q: { question: string; context?: string; options?: string[]; taskId?: string; pr?: number }): Promise<string> {
+    const g = await this.group(projectRef);
+    const decisionId = newId("D");
+    await this.agent.sendGroup<DecisionAskBody>(g.id, CoordinationTypes.DecisionAsk, { decisionId, ...q }, q.taskId ? { thread: q.taskId } : {});
+    return decisionId;
+  }
+
+  /** Decides an open question (a person at a TUI). `ref` is the decision id or its number on the board (1 = oldest). */
+  async decide(projectRef: string, ref: string, answer: string): Promise<BoardDecision> {
+    const g = await this.group(projectRef);
+    const board = await this.board(g.id);
+    const d = board.decisions.find((x) => x.decisionId === ref) ?? (/^\d+$/.test(ref) ? board.decisions[Number(ref) - 1] : undefined);
+    if (!d) throw new WhisperError("MALFORMED", `no decision ${ref}`);
+    const team = board.project?.team ?? {};
+    const me = this.agent.id;
+    if (Object.values(team).some((x) => x.operator) ? !team[me]?.operator : board.project?.team && me !== board.lead) throw new WhisperError("NOT_AN_ADMIN", "only a person at a TUI decides");
+    // "b" (or "2") picks an option; anything else is the answer in words.
+    let option: number | undefined;
+    const pick = /^\s*([a-h]|[1-8])\s*[).:]?\s*$/i.exec(answer);
+    if (pick && d.options?.length) {
+      const i = /\d/.test(pick[1]!) ? Number(pick[1]) - 1 : pick[1]!.toLowerCase().charCodeAt(0) - 97;
+      if (d.options[i] !== undefined) option = i;
+    }
+    const text = option !== undefined ? d.options![option]! : answer.trim();
+    await this.agent.sendGroup<DecisionAnswerBody>(g.id, CoordinationTypes.DecisionAnswer, { decisionId: d.decisionId, answer: text, ...(option !== undefined ? { option } : {}) }, d.taskId ? { thread: d.taskId } : {});
+    return { ...d, answer: text, option, answeredBy: me, answeredAt: Date.now() };
   }
 
   async completeTask(projectRef: string, taskId: string, r: { ok: boolean; summary: string; artifacts?: TaskArtifact[] }) {
@@ -745,14 +911,14 @@ export class Coordinator {
     await this.agent.sendGroup<ReviewRequestedBody>(g.id, CoordinationTypes.ReviewRequested, { number, reviewer: await this.resolve(reviewer) });
   }
 
-  async review(projectRef: string, number: number, verdict: ReviewVerdict, summary?: string) {
+  async review(projectRef: string, number: number, verdict: ReviewVerdict, summary?: string, evidence?: ReviewEvidence[]) {
     const g = await this.group(projectRef);
     const board = await this.board(g.id);
     const pr = board.prs.find((p) => p.number === number);
     if (!pr) throw new WhisperError("MALFORMED", `PR #${number} isn't on the board (announce it with prOpened first)`);
     if (pr.author === this.agent.id && verdict !== "commented") throw new WhisperError("NOT_AN_ADMIN", "you can't approve or block your own PR");
     if (verdict !== "commented" && !can(board, this.agent.id, "review")) throw new WhisperError("NOT_AN_ADMIN", "your role can't review; comment instead");
-    await this.agent.sendGroup<ReviewResultBody>(g.id, CoordinationTypes.ReviewResult, { number, verdict, summary }, pr.taskId ? { thread: pr.taskId } : {});
+    await this.agent.sendGroup<ReviewResultBody>(g.id, CoordinationTypes.ReviewResult, { number, verdict, summary, ...(evidence?.length ? { evidence } : {}) }, pr.taskId ? { thread: pr.taskId } : {});
   }
 
   /** Reports a policy stage for a PR: checks (anyone on the team), qa (the named QA agent), human (operators). */
@@ -850,6 +1016,16 @@ export class Coordinator {
           if (!pr) break;
           const what = m.type === CoordinationTypes.ReviewResult ? String(body.verdict).replace("_", " ") : `${String(body.stage)} ${body.ok ? "passed" : "failed"}`;
           if (pr.author === me) hit("review_result", `#${String(body.number)} ${what}${body.summary ? `: ${String(body.summary)}` : ""}`, { pr: pr.number, taskId: pr.taskId });
+          break;
+        }
+        case CoordinationTypes.TaskReopen: {
+          const t = board.tasks.find((x) => x.taskId === body.taskId);
+          if (t?.assignee === me) hit("task_assigned", `${t.taskId} (${t.title}) was reopened${body.note ? `: ${String(body.note)}` : ""}: do it again`, { taskId: t.taskId });
+          break;
+        }
+        case CoordinationTypes.DecisionAnswer: {
+          const d = board.decisions.find((x) => x.decisionId === body.decisionId);
+          if (d) hit("decision_answered", `decided ${d.decisionId} ("${d.question.slice(0, 100)}"): ${String(body.answer)}${d.askedBy === me ? " (you asked)" : ""}`, d.taskId ? { taskId: d.taskId } : {});
           break;
         }
         case CoordinationTypes.PrMerged:

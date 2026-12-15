@@ -3,19 +3,21 @@ import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { createWriteStream, type WriteStream } from "node:fs";
 import { homedir } from "node:os";
-import { join, relative } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
+import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
 import { decodeCard, encodeCard, TransportHub, type ContactCard, type Transport } from "@1claw/whisper-core";
 import { bridgeFor, type A2ABridge, type A2ACall } from "@1claw/whisper-a2a";
 import {
-  a2aOn, acceptInvite, agentFromEnv, agentsOn, briefFor, Coordinator, createInvite, Emitter, machinesOf, mergeQueue, operatorName, policyHash, resumeInvites, teamByName,
-  type Board, type GroupInfo, type PresenceEntry, type StoredMessage, type TeamA2ASpec, type TeamByName, type TeamSpec, type WhisperAgent,
+  a2aOn, acceptInvite, agentFromEnv, agentsOn, briefFor, Coordinator, createInvite, Emitter, machinesOf, mergeQueue, operatorName, parseTeam, policyHash, resumeInvites, teamByName,
+  type Board, type BoardDecision, type GroupInfo, type PresenceEntry, type StoredMessage, type TeamA2ASpec, type TeamByName, type TeamSpec, type WhisperAgent,
 } from "@1claw/whisper-sdk";
 import { agentFiles, claudeSettings, ensureSigningKey, guardStateFor, registerSigningKey, setupWorktreeGit, signingWorks, withQueue, writeJsonAtomic, type AgentFiles } from "./guardrails.js";
 import type { GuardState } from "./guard.js";
 import { logosFromEnv } from "@1claw/whisper-transport-logos";
 import { serveStableMcp, type StableEndpoint } from "./endpoint.js";
+import { runSummary, summaryKey } from "./summary.js";
 
 const run = promisify(execFile);
 
@@ -38,6 +40,10 @@ export interface HostedAgent {
   /** Guardrail files (guard state, Claude Code settings, git hooks), when the worktree is set up. */
   files?: AgentFiles;
   guard?: GuardState;
+  /** When it last finished (so only work after that wakes it). */
+  finishedAt?: number;
+  /** Times it was woken for new work, for a limit. */
+  wakes?: number[];
 }
 
 /** A PR waiting for a human's approval in the TUI. */
@@ -98,6 +104,10 @@ export interface HostedService {
   bridge: A2ABridge;
   calls: number;
   last?: A2ACall & { at: number; by: string };
+  /** The process running it (a2a.<name>.command), when whisper up starts it. */
+  proc?: ChildProcess;
+  /** Why its command isn't running, e.g. waiting for the person here to allow it. */
+  why?: string;
 }
 
 /** A DM with the cards of a machine's A2A services, so machines paired before a service was added learn it. */
@@ -125,7 +135,7 @@ export class TeamHost extends Emitter<HostEvents> {
   readonly services = new Map<string, HostedService>();
   /** Recent A2A calls made or served by this machine's identities, newest last. */
   readonly a2aCalls: Array<A2ACall & { at: number; who: string; peerName: string }> = [];
-  readonly policyHash?: string;
+  policyHash?: string;
   /** Problems setting up the guardrails, shown in the TUI. */
   readonly issues: string[] = [];
 
@@ -148,6 +158,16 @@ export class TeamHost extends Emitter<HostEvents> {
   }
   private log(text: string, level: HostEvents["log"][1] = "info") {
     this.emit("log", text, level);
+    this.timeline({ kind: "log", level, text });
+  }
+
+  // ---------------------------------------------------------------- timeline (whisper watch)
+
+  private timelineFile?: string;
+  /** One line per event, for `whisper watch`: this machine's log, and board activity from every machine. */
+  private timeline(e: Record<string, unknown>) {
+    if (!this.timelineFile) return;
+    void appendFile(this.timelineFile, `${JSON.stringify({ at: Date.now(), machine: this.o.machine, ...e })}\n`).catch(() => undefined);
   }
   private changed() {
     this.emit("change");
@@ -176,28 +196,152 @@ export class TeamHost extends Emitter<HostEvents> {
     return spec.allow === "team" ? [...Object.keys(this.o.team.agents), ...this.operatorNames] : spec.allow;
   }
 
+  private svcCtx?: { env: Record<string, string | undefined>; home: string; logger: (n: string) => { debug(): void; warn(m: string): void } };
   private async startServices(env: Record<string, string | undefined>, home: string, logger: (n: string) => { debug(): void; warn(m: string): void }) {
-    for (const name of a2aOn(this.o.team, this.o.machine)) {
-      const spec = this.o.team.a2a![name]!;
-      const agent = await agentFromEnv({
+    this.svcCtx = { env, home, logger };
+    for (const name of a2aOn(this.o.team, this.o.machine)) await this.startService(name);
+  }
+
+  private async startService(name: string) {
+    const { env, home, logger } = this.svcCtx!;
+    const spec = this.o.team.a2a![name]!;
+    const existing = this.services.get(name);
+    const agent =
+      existing?.agent ??
+      (await agentFromEnv({
         env: { ...env, WHISPER_HOME: home, WHISPER_PROFILE: this.profileOf(name), WHISPER_NAME: name, WHISPER_FRAMEWORK: "a2a", WHISPER_CAPABILITIES: "a2a", WHISPER_TRANSPORTS: "hub" },
         transports: { hub: () => this.hub!.view() },
         logger: logger(name),
-      });
-      const headers: Record<string, string> = {};
-      for (const line of (spec.headersEnv ? (env[spec.headersEnv] ?? "") : "").split("\n")) {
-        const i = line.indexOf(":");
-        if (i > 0) headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+      }));
+    const headers: Record<string, string> = {};
+    for (const line of (spec.headersEnv ? (env[spec.headersEnv] ?? "") : "").split("\n")) {
+      const i = line.indexOf(":");
+      if (i > 0) headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+    }
+    if (spec.headersEnv && !Object.keys(headers).length) this.log(`${name}: ${spec.headersEnv} is not set, so no credentials are sent to ${spec.url}`, "warn");
+    const bridge = bridgeFor(agent);
+    bridge.setExpose({ url: spec.url, allow: this.allowFor(spec), headers });
+    const svc: HostedService = existing ?? { name, spec, agent, bridge, calls: 0 };
+    svc.spec = spec;
+    this.services.set(name, svc);
+    this.log(`${name}: serving the A2A agent at ${spec.url} to ${spec.allow === "team" ? "the team" : Array.isArray(spec.allow) ? spec.allow.join(", ") : `${spec.allow} contacts`}`, "good");
+    if (spec.command) {
+      if (await this.commandAllowed(name, spec)) await this.runServiceCommand(svc);
+      else {
+        svc.why = `waiting for you to allow its command: /a2a allow ${name}`;
+        this.log(`${name}: team.yml asks this machine to run \`${spec.command}\` in ${this.commandCwd(spec)}. Check it, then allow it with /a2a allow ${name} (asked again whenever it changes)`, "warn");
       }
-      if (spec.headersEnv && !Object.keys(headers).length) this.log(`${name}: ${spec.headersEnv} is not set, so no credentials are sent to ${spec.url}`, "warn");
-      const bridge = bridgeFor(agent);
-      bridge.setExpose({ url: spec.url, allow: this.allowFor(spec), headers });
-      this.services.set(name, { name, spec, agent, bridge, calls: 0 });
-      this.log(`${name}: serving the A2A agent at ${spec.url} to ${spec.allow === "team" ? "the team" : Array.isArray(spec.allow) ? spec.allow.join(", ") : `${spec.allow} contacts`}`, "good");
-      // Check it's there now, rather than at the first call.
-      void fetch(new URL("/.well-known/agent-card.json", spec.url), { signal: AbortSignal.timeout(5000) })
-        .then((r) => (r.ok ? undefined : this.log(`${name}: ${spec.url} has no agent card (HTTP ${r.status}): is the A2A agent running?`, "warn")))
-        .catch(() => this.log(`${name}: can't reach ${spec.url}: start the A2A agent, or fix a2a.${name}.url in team.yml`, "warn"));
+      return;
+    }
+    // Check it's there now, rather than at the first call.
+    void this.probeService(name, spec.url, 5000);
+  }
+
+  private async probeService(name: string, url: string, ms: number): Promise<boolean> {
+    const end = Date.now() + ms;
+    let last = "";
+    while (!this.stopping) {
+      try {
+        const r = await fetch(new URL("/.well-known/agent-card.json", url), { signal: AbortSignal.timeout(Math.min(5000, Math.max(500, end - Date.now()))) });
+        if (r.ok) return true;
+        last = `${url} has no agent card (HTTP ${r.status}): is the A2A agent running?`;
+      } catch {
+        last = `can't reach ${url}: start the A2A agent, or fix a2a.${name}.url in team.yml`;
+      }
+      if (Date.now() >= end) break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    if (!this.stopping) this.log(`${name}: ${last}`, "warn");
+    return false;
+  }
+
+  private async stopService(name: string, forget = true) {
+    const svc = this.services.get(name);
+    if (!svc) return;
+    this.killServiceCommand(svc);
+    if (forget) {
+      svc.bridge.setExpose(undefined);
+      svc.bridge.stop();
+      await svc.agent.stop().catch(() => {});
+      this.services.delete(name);
+    }
+  }
+
+  // ---------------------------------------------------------------- a2a.<name>.command
+
+  private commandCwd(spec: TeamA2ASpec) {
+    const c = spec.cwd ?? ".";
+    return c === "~" || c.startsWith("~/") ? join(homedir(), c.slice(1)) : isAbsolute(c) ? c : join(this.o.repoDir, c);
+  }
+  private commandHash(name: string, spec: TeamA2ASpec) {
+    return createHash("sha256").update(JSON.stringify([this.o.slug, name, spec.command, this.commandCwd(spec)])).digest("hex");
+  }
+  private get approvalsFile() {
+    return join(this.home, "a2a-commands.json");
+  }
+  private async commandAllowed(name: string, spec: TeamA2ASpec) {
+    const ok = JSON.parse(await readFile(this.approvalsFile, "utf8").catch(() => "{}")) as Record<string, string>;
+    return ok[`${this.o.slug}/${name}`] === this.commandHash(name, spec);
+  }
+
+  /** The person here allows a service's command (exactly this command, in this folder) and starts it. */
+  async allowServiceCommand(name: string) {
+    const svc = this.services.get(name);
+    if (!svc?.spec.command) throw new Error(`no A2A service "${name}" with a command on this machine${this.services.size ? ` (here: ${[...this.services.keys()].join(", ")})` : ""}`);
+    const ok = JSON.parse(await readFile(this.approvalsFile, "utf8").catch(() => "{}")) as Record<string, string>;
+    ok[`${this.o.slug}/${name}`] = this.commandHash(name, svc.spec);
+    await writeFile(this.approvalsFile, JSON.stringify(ok, null, 2), { mode: 0o600 });
+    svc.why = undefined;
+    await this.runServiceCommand(svc);
+  }
+
+  private async runServiceCommand(svc: HostedService, attempt = 0) {
+    if (this.stopping || svc.proc) return;
+    const spec = svc.spec;
+    const cwd = this.commandCwd(spec);
+    if (!existsSync(cwd)) {
+      svc.why = `its folder ${cwd} doesn't exist (a2a.${svc.name}.cwd)`;
+      return this.log(`${svc.name}: not started: ${svc.why}`, "bad");
+    }
+    const logDir = join(this.o.repoDir, ".whisper", "logs");
+    await mkdir(logDir, { recursive: true });
+    const out = createWriteStream(join(logDir, `a2a-${svc.name}.log`), { flags: "a" });
+    const proc = spawn("sh", ["-c", spec.command!], { cwd, env: { ...process.env, ...this.o.env }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    proc.stdout!.pipe(out, { end: false });
+    proc.stderr!.pipe(out, { end: false });
+    svc.proc = proc;
+    const started = Date.now();
+    this.log(`${svc.name}: started \`${spec.command}\` (log: .whisper/logs/a2a-${svc.name}.log)`);
+    proc.on("error", (e) => this.log(`${svc.name}: could not start its command: ${e.message}`, "bad"));
+    proc.on("close", (code, sig) => {
+      out.end();
+      if (svc.proc === proc) svc.proc = undefined;
+      if (this.stopping || svc.why === "stopped") return;
+      // Ran a while: start counting again. Crashing at once: back off, up to a minute.
+      const n = Date.now() - started > 60_000 ? 0 : attempt + 1;
+      const wait = Math.min(60, 2 ** n);
+      svc.why = `exited (${sig ?? code}); restarting in ${wait} s`;
+      this.log(`${svc.name}: its command ${svc.why}`, "warn");
+      setTimeout(() => void this.runServiceCommand(svc, n), wait * 1000).unref?.();
+      this.changed();
+    });
+    this.changed();
+    if (await this.probeService(svc.name, spec.url, 30_000)) {
+      svc.why = undefined;
+      this.log(`${svc.name}: up at ${spec.url}`, "good");
+    }
+    this.changed();
+  }
+
+  private killServiceCommand(svc: HostedService) {
+    const p = svc.proc;
+    if (!p?.pid) return;
+    svc.why = "stopped";
+    svc.proc = undefined;
+    try {
+      process.kill(-p.pid, "SIGTERM"); // the whole process group: sh and what it started
+    } catch {
+      p.kill("SIGTERM");
     }
   }
 
@@ -266,6 +410,19 @@ export class TeamHost extends Emitter<HostEvents> {
     this.hub = new TransportHub(inner);
     const home = env.WHISPER_HOME ?? join(homedir(), ".whisper");
     this.home = home;
+    const logDir = join(this.o.repoDir, ".whisper", "logs");
+    await mkdir(logDir, { recursive: true }).catch(() => undefined);
+    this.timelineFile = join(logDir, "timeline.jsonl");
+    // Board activity already in the timeline (from before a restart) isn't written again.
+    for (const l of (await readFile(this.timelineFile, "utf8").catch(() => "")).split("\n").slice(-2000)) {
+      try {
+        const e = JSON.parse(l) as { kind?: string; at?: number };
+        if (e.kind === "board" && typeof e.at === "number") this.activitySeen = Math.max(this.activitySeen, e.at);
+      } catch {
+        // partial line
+      }
+    }
+    this.timeline({ kind: "start", text: `whisper up on ${this.o.machine}: ${this.local.join(", ")}` });
     if (this.o.worktrees !== false) await this.prepareGit();
     const logger = (name: string) => ({ debug: () => {}, warn: (m: string) => (/^(logos|waku): (history|backfill)|WHISPER_PASSPHRASE/.test(m) ? undefined : this.log(`${name}: ${m}`, "warn")) });
     const opName = operatorName(this.o.machine);
@@ -316,7 +473,100 @@ export class TeamHost extends Emitter<HostEvents> {
     await this.ensureProject();
     await this.announceServices();
     for (const h of this.agents.values()) await this.maybeStart(h);
+    this.watchUpstream();
     this.changed();
+  }
+
+  // ---------------------------------------------------------------- reloading team.yml
+
+  private upstreamTimer?: NodeJS.Timeout;
+  private upstreamSeen = "";
+  /** Tells the person when team.yml (or the spec) changed on GitHub, so they can /reload. */
+  private watchUpstream() {
+    if (this.o.worktrees === false || !existsSync(join(this.o.repoDir, ".git"))) return;
+    const check = async () => {
+      await this.git(["fetch", "-q", "origin"]);
+      const files = [".whisper/team.yml", ...(this.o.team.spec ? [this.o.team.spec] : [])];
+      const changed = (await this.git(["diff", "--name-only", "HEAD", "@{u}", "--", ...files])).split("\n").filter(Boolean);
+      const key = changed.length ? await this.git(["rev-parse", "@{u}"]) : "";
+      if (!changed.length || key === this.upstreamSeen) return;
+      this.upstreamSeen = key;
+      this.log(`${changed.join(" and ")} changed on GitHub: /reload to pull and apply it (new tasks, guardrails, A2A services)`, "warn");
+    };
+    this.upstreamTimer = setInterval(() => void check().catch(() => undefined), 120_000);
+    this.upstreamTimer.unref?.();
+  }
+
+  /** Pulls the repo, reads team.yml again and applies it (see reload). */
+  async reloadFromDisk(): Promise<string[]> {
+    if (existsSync(join(this.o.repoDir, ".git"))) {
+      await this.git(["pull", "-q", "--ff-only"]).catch((e) => {
+        throw new Error(`git pull failed in ${this.o.repoDir}: ${(e as Error).message.split("\n")[0]}`);
+      });
+    }
+    const file = join(this.o.repoDir, ".whisper", "team.yml");
+    return this.reload(parseTeam(await readFile(file, "utf8"), file));
+  }
+
+  /**
+   * Applies a changed team.yml while running: new tasks, guardrails, A2A services, briefs for agents
+   * started from now on. Changing who is on the team (agents, lead, machines) needs a restart: refused.
+   */
+  async reload(next: TeamSpec): Promise<string[]> {
+    const prev = this.o.team;
+    const who = (t: TeamSpec) => JSON.stringify([t.lead, Object.entries(t.agents).map(([n, a]) => [n, a.machine]).sort()]);
+    if (who(prev) !== who(next)) throw new Error("team.yml changes who is on the team (agents, machines or the lead): /restart to apply that");
+    if (next.project && next.project.toLowerCase() !== this.o.slug.toLowerCase()) throw new Error(`team.yml is for ${next.project}, not ${this.o.slug}`);
+    const out: string[] = [];
+    this.o.team = next;
+    const newTasks = next.tasks.filter((t) => !prev.tasks.some((p) => p.id === t.id));
+    if (newTasks.length) out.push(`${newTasks.length} new task${newTasks.length > 1 ? "s" : ""}: ${newTasks.map((t) => t.id).join(", ")}${this.hasLead ? "" : " (the lead's machine adds them to the board)"}`);
+    const hash = next.policy ? policyHash(next.policy) : undefined;
+    if (hash !== this.policyHash) {
+      this.policyHash = hash;
+      for (const h of this.agents.values()) {
+        await h.agent.setPresence({ policy: hash ?? "" });
+        if (this.o.worktrees !== false) await this.setupGuardrails(h);
+      }
+      await this.refreshGuards().catch(() => {});
+      out.push(`guardrails updated${hash ? ` (policy ${hash})` : " (none)"}`);
+    } else if (JSON.stringify(prev.agents) !== JSON.stringify(next.agents) && this.o.worktrees !== false) {
+      // Ownership and permissions live in the guard state too.
+      for (const h of this.agents.values()) await this.setupGuardrails(h);
+      out.push("roles and ownership updated");
+    }
+    const mine = (t: TeamSpec) => Object.fromEntries(a2aOn(t, this.o.machine).map((n) => [n, JSON.stringify(t.a2a![n])]));
+    const [was, now] = [mine(prev), mine(next)];
+    for (const n of Object.keys(was)) {
+      if (now[n] === was[n]) continue;
+      await this.stopService(n, !now[n]);
+      if (!now[n]) out.push(`A2A service ${n} stopped`);
+    }
+    for (const n of Object.keys(now)) {
+      if (now[n] === was[n]) continue;
+      if (!this.svcCtx) continue;
+      const fresh = !this.services.has(n);
+      await this.startService(n);
+      if (fresh) {
+        const a = this.services.get(n)!.agent;
+        this.watchA2A(a);
+        a.on("message", (m) => void this.onTeamCards(a, m));
+        for (const b of this.identities) if (b !== a) {
+          await this.trust(a, b.card);
+          await this.trust(b, a.card);
+        }
+        for (const c of await this.primary.agent.contacts()) if (c.trust === "verified" && this.isTeamName(c.alias ?? "") && !this.local.includes(c.alias ?? "")) await this.trust(a, c.card);
+      }
+      out.push(`A2A service ${n} ${fresh ? "started" : "updated"}`);
+    }
+    if (Object.keys(now).some((n) => now[n] !== was[n])) await this.announceServices();
+    for (const k of ["spec", "conventions", "finish"] as const) if (prev[k] !== next[k]) out.push(`${k} changed: agents started from now on get it`);
+    if (JSON.stringify(prev.a2a ?? {}) !== JSON.stringify(next.a2a ?? {}) && !out.some((l) => l.startsWith("A2A"))) out.push("A2A services on other machines changed");
+    await this.ensureProject();
+    this.boardChanged();
+    if (!out.length) out.push("nothing changed");
+    this.log(`team.yml reloaded: ${out.join("; ")}`, "good");
+    return out;
   }
 
   // ---------------------------------------------------------------- git
@@ -391,12 +641,115 @@ export class TeamHost extends Emitter<HostEvents> {
     this.boardTimer = setTimeout(() => {
       this.boardTimer = undefined;
       void this.refreshGuards().catch((e) => this.log(`guard refresh failed: ${(e as Error).message}`, "warn"));
+      void this.afterBoard().catch(() => undefined);
       this.changed();
     }, 150);
     this.boardTimer.unref?.();
   }
   private changedSoon() {
     this.boardChanged();
+  }
+
+  private decisionsSeen?: Set<string>;
+  private activitySeen = 0;
+  private lastSummary?: string;
+  /** After board changes: tell the person about questions, log activity, wake agents with new work, sum up a finished run. */
+  private async afterBoard() {
+    if (this.stopping) return;
+    const board = await this.board();
+    if (!board) return;
+    const name = (id?: string) => (id ? (board.project?.team?.[id]?.name ?? id.slice(0, 10)) : "?");
+    // Board activity, from every machine, into the timeline.
+    for (const a of board.activity) {
+      if (a.at <= this.activitySeen) continue;
+      this.timeline({ kind: "board", at: a.at, by: name(a.by), text: a.summary });
+    }
+    this.activitySeen = Math.max(this.activitySeen, ...board.activity.map((a) => a.at));
+    // Questions for a person.
+    const first = !this.decisionsSeen;
+    this.decisionsSeen ??= new Set();
+    board.decisions.forEach((d, i) => {
+      const key = `${d.decisionId}:${d.answer ? "a" : "q"}`;
+      if (this.decisionsSeen!.has(key)) return;
+      this.decisionsSeen!.add(key);
+      if (d.answer) {
+        if (!first) this.log(`decided ${d.decisionId}: ${d.answer} (${name(d.answeredBy)})`, "good");
+      } else {
+        this.log(`question for you (${i + 1}) from ${name(d.askedBy)}: ${d.question}${d.options?.length ? `  ${d.options.map((o, j) => `${String.fromCharCode(97 + j)}) ${o}`).join("  ")}` : ""}  → /decide ${i + 1} ${d.options?.length ? "a|b|…|your words" : "<your answer>"}`, "warn");
+      }
+    });
+    await this.wakeAgents(board);
+    // The run is over: every task finished, nothing open. Once per state of the board.
+    if (board.tasks.length && board.tasks.every((t) => ["done", "rejected", "failed"].includes(t.status)) && !board.prs.some((p) => p.state !== "merged")) {
+      const key = summaryKey(board);
+      const keyFile = join(this.o.repoDir, ".whisper", "logs", ".summary-key");
+      this.lastSummary ??= await readFile(keyFile, "utf8").catch(() => "");
+      if (key !== this.lastSummary) {
+        this.lastSummary = key;
+        const file = join(this.o.repoDir, ".whisper", "logs", `summary-${new Date().toISOString().replace(/[:.]/g, "-")}.md`);
+        await writeFile(file, runSummary(board, { a2a: this.a2aCalls, machine: this.o.machine }));
+        await writeFile(keyFile, key);
+        this.log(`run finished: every task is done. Summary: ${relative(this.o.repoDir, file)} (whisper watch --summary)`, "good");
+        this.timeline({ kind: "summary", file });
+      }
+    }
+  }
+
+  /**
+   * A finished agent starts again when there is new work for it: a task given to it or reopened, a review
+   * asked of it, a person's answer, its PR reviewed, a mention, or (the lead) a PR ready to merge.
+   */
+  private async wakeAgents(board: Board) {
+    if (this.o.autoStart === false) return;
+    const queue = mergeQueue(board);
+    for (const h of this.agents.values()) {
+      if (h.state !== "done" || h.proc) continue;
+      const since = h.finishedAt ?? 0;
+      const me = h.agent.id;
+      const why: string[] = [];
+      for (const t of board.tasks) if (t.assignee === me && t.status === "open" && !t.blockedBy?.length && t.updatedAt > since) why.push(`task ${t.key ?? t.taskId} (${t.title})`);
+      if (board.lead === me) for (const q of queue) if (q.ready && q.pr.updatedAt > since) why.push(`#${q.pr.number} is ready to merge`);
+      const evs = await new Coordinator(h.agent)
+        .events(since, { project: board.groupId, kinds: ["task_assigned", "task_unblocked", "review_requested", "review_result", "stage_needed", "decision_answered", "mention"] })
+        .catch(() => []);
+      why.push(...evs.map((e) => e.summary));
+      if (!why.length) continue;
+      // At most 3 wakes an hour, so an agent that can't make progress doesn't loop.
+      h.wakes = (h.wakes ?? []).filter((t) => Date.now() - t < 3600_000);
+      if (h.wakes.length >= 3) continue;
+      h.wakes.push(Date.now());
+      this.log(`${h.name}: starting again for new work: ${[...new Set(why)].slice(0, 3).join("; ")}`, "good");
+      h.state = "waiting";
+      h.restarts = 0;
+      await this.startAgent(h.name, true).catch((e) => this.line(h, `couldn't start: ${(e as Error).message}`));
+    }
+  }
+
+  /** Questions on the board, oldest first (numbered from 1 for /decide). */
+  async decisions(): Promise<BoardDecision[]> {
+    return (await this.board())?.decisions ?? [];
+  }
+
+  /** The person here decides an open question. */
+  async decide(ref: string, answer: string): Promise<BoardDecision> {
+    const op = this.operator;
+    if (!op) throw new Error("not started");
+    const g = await this.projectGroup(op);
+    if (!g) throw new Error("this machine's operator isn't in the project yet");
+    const d = await new Coordinator(op).decide(g.id, ref, answer);
+    this.boardChanged();
+    return d;
+  }
+
+  /** The person here reopens a task (by id or team.yml key), and with dependents what depends on it. */
+  async reopen(ref: string, o: { dependents?: boolean; note?: string } = {}): Promise<string[]> {
+    const op = this.operator;
+    if (!op) throw new Error("not started");
+    const g = await this.projectGroup(op);
+    if (!g) throw new Error("this machine's operator isn't in the project yet");
+    const ids = await new Coordinator(op).reopenTask(g.id, ref, o);
+    this.boardChanged();
+    return ids;
   }
 
   async board(): Promise<Board | undefined> {
@@ -596,11 +949,11 @@ export class TeamHost extends Emitter<HostEvents> {
       await coord.setPolicy(g.id, this.o.team.policy);
       this.log(this.o.team.policy ? `guardrails published to the team (policy ${this.policyHash})` : "guardrails removed from the board (team.yml has no policy)", "good");
     }
-    // Tasks added to team.yml since the project opened (matched by title) are created now.
+    // Tasks added to team.yml since the project opened (matched by key: team.yml's id; older boards by title) are created now.
     if (known.length === others.length) {
       const have = new Map<string, string>();
       for (const t of this.o.team.tasks) {
-        const on = board.tasks.find((b) => b.title === t.title);
+        const on = board.tasks.find((b) => b.key === t.id) ?? board.tasks.find((b) => !b.key && b.title === t.title);
         if (on) have.set(t.id, on.taskId);
       }
       const n = await this.createMissingTasks(coord, g.id, have);
@@ -619,7 +972,7 @@ export class TeamHost extends Emitter<HostEvents> {
         if (!(t.dependsOn ?? []).every((d) => ids.has(d))) continue;
         progressed = true;
         const r = await coord.createTask(project, {
-          title: t.title, description: t.description, assignee: t.assignee, files: t.files, priority: t.priority,
+          title: t.title, key: t.id, description: t.description, assignee: t.assignee, files: t.files, priority: t.priority,
           dependsOn: (t.dependsOn ?? []).map((d) => ids.get(d)!),
         });
         ids.set(t.id, r.taskId);
@@ -701,6 +1054,7 @@ export class TeamHost extends Emitter<HostEvents> {
       if (h.state === "stopped") return this.changed();
       if (ok || code === 0) {
         h.state = "done";
+        h.finishedAt = Date.now();
         void h.agent.setPresence({ status: "online", activity: "finished", taskId: "" });
         this.line(h, "finished");
       } else if (!this.stopping && h.restarts < MAX_RESTARTS && !h.why?.includes("not found")) {
@@ -801,7 +1155,9 @@ export class TeamHost extends Emitter<HostEvents> {
       await h.agent.stop().catch(() => {});
     }
     await this.operator?.stop().catch(() => {});
+    clearInterval(this.upstreamTimer);
     for (const s of this.services.values()) {
+      this.killServiceCommand(s);
       s.bridge.stop();
       await s.agent.stop().catch(() => {});
     }
