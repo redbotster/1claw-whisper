@@ -68,3 +68,19 @@ describe("TUI render", () => {
     expect(half(renderFrame(st, 150, 32, false), "l")).toMatch(/OUT dm/);
   });
 });
+
+describe("terminal widths", () => {
+  it("counts emoji and CJK as two columns, so lines never spill into the next row", async () => {
+    const { fit, textWidth } = await import("./render.js");
+    expect(textWidth("💬 hi")).toBe(5);
+    expect(textWidth("⚑ PR #5")).toBe(7);
+    expect(textWidth("✓ ok")).toBe(4);
+    expect(textWidth("日本")).toBe(4);
+    expect(textWidth("👩‍💻")).toBe(2);
+    expect(textWidth("❤️")).toBe(2);
+    for (const w of [5, 10, 11, 40]) {
+      const line = fit([["💬 Now the CLI tests and the CLI itself. 日本語 ", ""], ["→ ✓", "gray"]], w, false);
+      expect(textWidth(line)).toBe(w);
+    }
+  });
+});

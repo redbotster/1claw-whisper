@@ -10,17 +10,53 @@ const SGR: Record<Exclude<Style, "">, string> = {
   dim: "2", bold: "1", cyan: "36", green: "32", yellow: "33", red: "31", magenta: "35", gray: "90", inverse: "7", blue: "34",
 };
 
-/** Truncates or pads a styled line to exactly `width` visible columns. */
+/** Columns a code point takes in a terminal: 0 for combining marks and joiners, 2 for wide (CJK, emoji). */
+export function charWidth(ch: string, prev?: string): number {
+  const cp = ch.codePointAt(0)!;
+  if (cp === 0x200d || (cp >= 0xfe00 && cp <= 0xfe0f) || /\p{Mn}|\p{Me}/u.test(ch)) return 0;
+  if (prev === "\u200d") return 0; // the rest of an emoji ZWJ sequence
+  if (/\p{Emoji_Presentation}/u.test(ch)) return 2;
+  if ((cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) || (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xfe30 && cp <= 0xfe4f) || (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x20000 && cp <= 0x3fffd)) return 2;
+  return 1;
+}
+
+/** Visible width of a string in terminal columns. */
+export function textWidth(text: string): number {
+  let w = 0;
+  let prev: string | undefined;
+  for (const ch of text) {
+    // A text-style symbol followed by VS16 (U+FE0F) is drawn as a 2-column emoji.
+    w += ch === "\ufe0f" && prev && charWidth(prev) === 1 ? 1 : charWidth(ch, prev);
+    prev = ch;
+  }
+  return w;
+}
+
+/** The longest prefix of `text` that fits in `cols` columns. */
+function clip(text: string, cols: number): string {
+  let w = 0;
+  let out = "";
+  let prev: string | undefined;
+  for (const ch of text) {
+    const cw = ch === "\ufe0f" && prev && charWidth(prev) === 1 ? 1 : charWidth(ch, prev);
+    if (w + cw > cols) break;
+    w += cw;
+    out += ch;
+    prev = ch;
+  }
+  return out;
+}
+
+/** Truncates or pads a styled line to exactly `width` visible columns (wide characters count double). */
 export function fit(line: Line, width: number, ansi = true): string {
   let out = "";
   let used = 0;
   for (const [text, style] of line) {
     if (used >= width) break;
-    const chars = [...text.replace(/[\r\n\t]/g, " ")];
+    const t = text.replace(/[\r\n\t]/g, " ");
     const room = width - used;
-    let piece = chars.length > room ? chars.slice(0, Math.max(0, room - 1)).join("") + "…" : chars.join("");
-    if (room === 1 && chars.length > 1) piece = "…";
-    used += [...piece].length;
+    const piece = textWidth(t) > room ? (room === 1 ? "…" : `${clip(t, room - 1)}…`) : t;
+    used += textWidth(piece);
     out += ansi && style ? `\x1b[${SGR[style]}m${piece}\x1b[0m` : piece;
   }
   return out + " ".repeat(Math.max(0, width - used));
@@ -32,7 +68,7 @@ export function wrap(text: string, width: number, maxLines: number): string[] {
   let cur = "";
   for (const w of words) {
     if (!cur) cur = w;
-    else if ([...cur].length + 1 + [...w].length <= width) cur += ` ${w}`;
+    else if (textWidth(cur) + 1 + textWidth(w) <= width) cur += ` ${w}`;
     else {
       lines.push(cur);
       cur = w;
@@ -42,7 +78,7 @@ export function wrap(text: string, width: number, maxLines: number): string[] {
   if (cur && lines.length < maxLines) lines.push(cur);
   if (lines.length === maxLines && words.join(" ").length > lines.join(" ").length) {
     const last = lines[maxLines - 1]!;
-    lines[maxLines - 1] = [...last].length >= width ? [...last].slice(0, width - 1).join("") + "…" : `${last}…`;
+    lines[maxLines - 1] = textWidth(last) >= width ? `${clip(last, width - 1)}…` : `${last}…`;
   }
   return lines.length ? lines : [""];
 }

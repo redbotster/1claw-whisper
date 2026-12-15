@@ -34,6 +34,10 @@ describe("guard: shell commands", () => {
   it("splits command lines like a shell would", () => {
     expect(splitCommands(`git add . && git commit -m "fix: a; b" || echo 'x | y'; ls`)).toEqual([["git", "add", "."], ["git", "commit", "-m", "fix: a; b"], ["echo", "x | y"], ["ls"]]);
     expect(splitCommands("FOO=1 npm test # comment\necho $(git push origin main)")).toEqual([["FOO=1", "npm", "test"], ["echo"], ["git", "push", "origin", "main"]]);
+    // Redirections aren't arguments; here-document bodies aren't commands.
+    expect(splitCommands("git push -q -u origin agent/lib/T-1 2>&1 | tail -2")).toEqual([["git", "push", "-q", "-u", "origin", "agent/lib/T-1"], ["tail", "-2"]]);
+    expect(splitCommands("npm test >out.log 2>&1 && cat <in.txt")).toEqual([["npm", "test", "\u0000>out.log"], ["cat"]]);
+    expect(splitCommands("cat > notes.md <<'EOF'\ngit push origin main\nEOF\nls")).toEqual([["cat", "\u0000>notes.md"], ["ls"]]);
   });
 
   it("keeps agents off protected branches and force-pushes", () => {
@@ -47,6 +51,11 @@ describe("guard: shell commands", () => {
     expect(bash("git push origin --delete main")).toMatch(/protected/);
     expect(bash("git push --mirror")).toMatch(/one branch at a time/);
     expect(bash("cd src && FOO=1 git push origin main")).toMatch(/protected/);
+    expect(bash("git push -q -u origin agent/dev/T-1 2>&1 | tail -2")).toBe("allowed");
+    expect(bash("git push origin main 2>/dev/null")).toMatch(/protected/);
+    expect(bash("cat > notes.md <<'EOF'\ngit push origin main\nEOF")).toBe("allowed");
+    expect(bash("cat <<EOF > .whisper/team.yml\nx: 1\nEOF")).toMatch(/read-only/);
+    expect(bash("git log > .github/workflows/x.yml")).toMatch(/read-only/);
     expect(bash(`bash -c "git push origin main"`)).toMatch(/protected/);
   });
 

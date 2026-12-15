@@ -55,13 +55,21 @@ const SIGNING_KEYS = /^(commit\.gpgsign|tag\.gpgsign|gpg\.|user\.signingkey|core
 
 // ------------------------------------------------------------------ shell parsing (best effort)
 
-/** Splits a shell command line into simple commands (on ; && || | & and newlines), each as words. */
+/** Marks a word that is an output redirection target (`> file`), not an argument. */
+export const REDIR = "\u0000>";
+
+/**
+ * Splits a shell command line into simple commands (on ; && || | & and newlines), each as words.
+ * Redirections are not arguments: `2>&1` and `< in` disappear, `> file` becomes REDIR + "file".
+ * Here-document bodies are data, not commands, and are skipped.
+ */
 export function splitCommands(cmd: string): string[][] {
   const out: string[][] = [];
   let words: string[] = [];
   let cur = "";
   let has = false;
   let q: "'" | '"' | null = null;
+  const heredocs: Array<{ delim: string; strip: boolean }> = [];
   const endWord = () => {
     if (has) words.push(cur);
     cur = "";
@@ -71,6 +79,23 @@ export function splitCommands(cmd: string): string[][] {
     endWord();
     if (words.length) out.push(words);
     words = [];
+  };
+  /** Reads one shell word starting at i (quotes removed); returns it and the index after it. */
+  const readWord = (i: number): [string, number] => {
+    while (cmd[i] === " " || cmd[i] === "\t") i++;
+    let w = "";
+    let qq: string | null = null;
+    for (; i < cmd.length; i++) {
+      const c = cmd[i]!;
+      if (qq) {
+        if (c === qq) qq = null;
+        else w += c;
+      } else if (c === "'" || c === '"') qq = c;
+      else if (/[\s;|&()<>`]/.test(c)) break;
+      else if (c === "\\" && i + 1 < cmd.length) w += cmd[++i];
+      else w += c;
+    }
+    return [w, i];
   };
   for (let i = 0; i < cmd.length; i++) {
     const c = cmd[i]!;
@@ -86,14 +111,51 @@ export function splitCommands(cmd: string): string[][] {
     } else if (c === "\\" && i + 1 < cmd.length) {
       if (cmd[i + 1] !== "\n") (cur += cmd[i + 1]), (has = true);
       i++;
+    } else if (c === ">" || c === "<" || (c === "&" && cmd[i + 1] === ">")) {
+      // An all-digit word right before is the file descriptor (2>), not an argument.
+      if (has && /^\d+$/.test(cur)) (cur = ""), (has = false);
+      else endWord();
+      let op = c;
+      while (i + 1 < cmd.length && /[<>&|-]/.test(cmd[i + 1]!) && op.length < 3) {
+        const nx = cmd[i + 1]!;
+        if (nx === "-" && op !== "<<") break;
+        op += nx;
+        i++;
+      }
+      if (op === "<<" || op === "<<-") {
+        const [delim, j] = readWord(i + 1);
+        heredocs.push({ delim, strip: op === "<<-" });
+        i = j - 1;
+        continue;
+      }
+      if (op === "<<<") {
+        const [, j] = readWord(i + 1);
+        i = j - 1;
+        continue;
+      }
+      const [target, j] = readWord(i + 1);
+      i = j - 1;
+      // >&1, 2>&-: a descriptor, not a file. < file: input only.
+      if (op.startsWith("<") || (/&$/.test(op) && /^(\d+|-)$/.test(target))) continue;
+      words.push(REDIR + target);
     } else if (c === " " || c === "\t") endWord();
-    else if (c === "\n" || c === ";" || c === "|" || c === "&" || c === "(" || c === ")" || c === "`") endCmd();
+    else if (c === "\n") {
+      endCmd();
+      // Skip here-document bodies up to their delimiters.
+      for (const h of heredocs.splice(0)) {
+        for (;;) {
+          const nl = cmd.indexOf("\n", i + 1);
+          const line = cmd.slice(i + 1, nl < 0 ? cmd.length : nl);
+          i = nl < 0 ? cmd.length : nl;
+          if ((h.strip ? line.replace(/^\t+/, "") : line) === h.delim || nl < 0) break;
+        }
+      }
+    } else if (c === ";" || c === "|" || c === "&" || c === "(" || c === ")" || c === "`") endCmd();
     else if (c === "$" && cmd[i + 1] === "(") {
       endCmd();
       i++;
     } else if (c === "#" && !has) {
-      while (i < cmd.length && cmd[i] !== "\n") i++;
-      endCmd();
+      while (i + 1 < cmd.length && cmd[i + 1] !== "\n") i++;
     } else {
       cur += c;
       has = true;
@@ -190,8 +252,14 @@ export function checkTool(st: GuardState, tool: string, input: Record<string, un
 export function checkBash(st: GuardState, command: string, cwd = st.worktree, depth = 0): Verdict {
   const secret = secretMention(st, command);
   if (secret) return deny(`commands may not touch ${secret}`);
-  for (const raw of splitCommands(command)) {
+  for (const all of splitCommands(command)) {
+    const redirects = all.filter((x) => x.startsWith(REDIR)).map((x) => x.slice(REDIR.length));
+    const raw = all.filter((x) => !x.startsWith(REDIR));
     const w = unwrap(raw);
+    if (!w.length && redirects.length) {
+      const v = checkWrites(st, "", [], redirects, cwd);
+      if (!v.ok) return v;
+    }
     if (!w.length) continue;
     const bin = w[0]!.split("/").pop()!;
     if ((bin === "bash" || bin === "sh" || bin === "zsh") && w.includes("-c") && depth < 3) {
@@ -210,19 +278,19 @@ export function checkBash(st: GuardState, command: string, cwd = st.worktree, de
       if (other) return deny(`another agent's worktree (${other.split(sep).pop()}) is off limits`);
       continue;
     }
-    const v = bin === "git" ? checkGit(st, w.slice(1), cwd) : bin === "gh" ? checkGh(st, w.slice(1)) : checkWrites(st, bin, w, raw, cwd);
+    const v = bin === "git" ? checkGit(st, w.slice(1), cwd) : bin === "gh" ? checkGh(st, w.slice(1)) : checkWrites(st, bin, w, redirects, cwd);
     if (!v.ok) return v;
+    if (redirects.length && (bin === "git" || bin === "gh")) {
+      const r = checkWrites(st, "", [], redirects, cwd);
+      if (!r.ok) return r;
+    }
   }
   return allow;
 }
 
 /** Shell commands that write files: refuse read-only and other agents' paths. */
-function checkWrites(st: GuardState, bin: string, w: string[], raw: string[], cwd: string): Verdict {
-  const targets: string[] = [];
-  for (let i = 0; i < raw.length; i++) {
-    const m = /^\d*>>?(.*)$/.exec(raw[i]!);
-    if (m) targets.push(m[1] || raw[i + 1] || "");
-  }
+function checkWrites(st: GuardState, bin: string, w: string[], redirects: string[], cwd: string): Verdict {
+  const targets = [...redirects];
   const writers = new Set(["rm", "mv", "cp", "tee", "truncate", "chmod", "chown", "ln", "touch", "mkdir", "rmdir", "install", "rsync", "dd", "unlink"]);
   const inPlace = (bin === "sed" || bin === "perl" || bin === "ruby") && w.some((x) => /^-[a-zA-Z]*i/.test(x) || x.startsWith("--in-place"));
   if (writers.has(bin) || inPlace) targets.push(...w.slice(1).filter((x) => !x.startsWith("-")));
