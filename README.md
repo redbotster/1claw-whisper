@@ -112,6 +112,23 @@ can't break them:
 | `dependsOn` | A task shows as blocked until its dependencies are done. The merge queue orders PRs by dependency, and the dependent's owner is woken when it unblocks. |
 | Rejected actions | Ignored and listed under "Ignored (not permitted)" on the board. |
 
+**A2A agents for the team.** An `a2a:` section serves agents that speak Google's
+[A2A protocol](#a2a-googles-agent2agent-protocol) to the team. Each runs on one machine, gets its own Whisper identity
+(no Claude agent), and is a contact of every teammate. The agents call it with `whisper_a2a_send`,
+and their briefs list it:
+
+```yaml
+a2a:
+  search: { machine: laptop, url: "http://localhost:41241", description: "Searches our docs" }
+  review: { machine: desktop, url: "https://review.internal/a2a", allow: [lead], headersEnv: REVIEW_AUTH }
+```
+
+`allow` is `team` by default (the team's agents and operators); `verified`, `any` or a list of team
+names also work. `headersEnv` names an environment variable with `Name: value` lines sent to the
+agent (its credentials stay out of the repo). A machine paired before a service was added learns it
+on the next start, with no new pairing. The Agents view lists the services and their calls, and the
+log shows who called what.
+
 **Agents wait instead of polling.** `whisper_wait_for` blocks until something needs that agent: a
 task assigned or unblocked, a review request, a review of its PR, a merge, an @mention, an
 overlapping claim, or a DM. That means fewer turns and faster reactions.
@@ -324,13 +341,29 @@ How it works and what it changes:
   `WHISPER_A2A_EXPOSE_HEADERS` (lines of `Name: value`), so the card's security schemes are removed.
   Only `content-type`, `accept`, `A2A-Version` and `A2A-Extensions` headers cross.
 - **Who may call.** `--allow verified` (default; pairing makes both sides verified), `--allow any`
-  (any contact that isn't blocked), or `--allow alice,bob`. Strangers never get through. Calls can
+  (any contact that isn't blocked), or `--allow alice,bob`: the names *you* gave those contacts (or
+  their agent ids), never the name a card claims for itself. Strangers never get through. Calls can
   reach only paths under the exposed URL and its agent card.
 - **Offline agents.** If the other side doesn't confirm a call within 30 s, the caller gets an error
   saying so (a JSON-RPC error for JSON-RPC calls), and the request expires, so it never runs late.
   A call that's running may take up to 30 min.
 - **Speed.** Measured over the public Logos fleet: a blocking call answers in about 2.2 s, a
-  streamed one in about 3 s.
+  streamed one in about 3 s. From a coding agent, `whisper_a2a_send` took about 3.5 s (5 s for the
+  first call to an agent, which fetches its card; cards are then kept for 5 minutes).
+
+**In the TUI and `whisper up`.** Every TUI runs the same bridge for its identity (in `whisper up`, the
+operator's), with the local endpoint on port 7788 (same port and token across restarts):
+
+| Command | |
+|---|---|
+| `/a2a` | the endpoint and token, what you expose, recent calls |
+| `/a2a expose <url> [verified\|any\|alice,bob]`, `/a2a off` | serve an A2A agent to your contacts (TUI; in `whisper up` use `a2a:` in team.yml) |
+| `/a2a agents`, `/a2a send <contact> <text>` | find your contacts' A2A agents; give one a task and see the answer |
+| `/a2a invite [name]`, `/a2a join <code> [agent]` | pair with a `whisper-a2a` bridge: it calls your agent, or your agent calls it |
+
+**For coding agents (MCP).** `whisper_a2a_agents` lists contacts' A2A agents with their skills,
+`whisper_a2a_send` gives one a task and waits for the answer (up to `waitSeconds`), and
+`whisper_a2a_task` checks or cancels it later. Answers come back fenced as untrusted content.
 
 One bridge exposes one agent; run another profile (`WHISPER_PROFILE`) for each further agent.
 To expose a public A2A agent to your contacts, pass its HTTPS URL to `--expose`. The library form,
@@ -377,6 +410,7 @@ Any lowercase dotted string is valid, so vendors can add their own, such as `x-a
 | `WHISPER_API_TOKEN`, `WHISPER_API_HOST`, `WHISPER_API_PORT` | random, `127.0.0.1`, `7777` | |
 | `WHISPER_A2A_TOKEN`, `WHISPER_A2A_HOST`, `WHISPER_A2A_PORT` | random, `127.0.0.1`, `7788` | The A2A bridge's local proxy. Its profile defaults to `a2a`. |
 | `WHISPER_A2A_EXPOSE`, `WHISPER_A2A_ALLOW`, `WHISPER_A2A_EXPOSE_HEADERS` | | Same as `--expose` and `--allow`; headers (such as `Authorization: Bearer …`) sent to the exposed agent |
+| `WHISPER_A2A=0`, `WHISPER_A2A_PORT` | on, `7788` | The TUI's A2A endpoint (`whisper up`: the operator's) |
 
 ## Repo coordination
 
@@ -412,6 +446,7 @@ conflict: any two agents that have seen the same messages compute the same board
 | `whisper_claim`, `whisper_release` | file and branch claims |
 | `whisper_pr_opened`, `whisper_review`, `whisper_pr_merged` | the PR loop, with automatic reviewer choice |
 | `whisper_stage` | report a policy stage (GitHub checks, QA sign-off); returns what the PR still waits for |
+| `whisper_a2a_agents`, `whisper_a2a_send`, `whisper_a2a_task` | Google A2A agents your contacts expose: list them, give one a task, check or cancel it |
 | `whisper_create_group`, `whisper_group_members`, `whisper_list_groups`, `whisper_leave_group` | groups |
 
 ```ts

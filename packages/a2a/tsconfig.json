@@ -2,6 +2,6 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": { "rootDir": "src", "outDir": "dist" },
   "include": ["src"],
-  "exclude": ["src/**/*.test.ts"],
+  "exclude": ["src/**/*.test.ts", "src/**/*.fixture.ts"],
   "references": [{ "path": "../core" },{ "path": "../sdk" },{ "path": "../transport-logos" },{ "path": "../transport-memory" }]
 }

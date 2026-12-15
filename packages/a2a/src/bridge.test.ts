@@ -1,16 +1,14 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { AddressInfo } from "node:net";
-import type { Server } from "node:http";
-import express from "express";
 import { serve } from "@hono/node-server";
 import { MemoryStore } from "@1claw/whisper-core";
 import { MemoryBus, MemoryTransport } from "@1claw/whisper-transport-memory";
 import { WhisperAgent } from "@1claw/whisper-sdk";
-import { AGENT_CARD_PATH, A2A_PROTOCOL_VERSION, Role, TaskState, type AgentCard, type Message, type Task } from "@a2a-js/sdk";
-import { AgentEvent, DefaultRequestHandler, InMemoryTaskStore, type AgentExecutor } from "@a2a-js/sdk/server";
-import { agentCardHandler, jsonRpcHandler, restHandler, UserBuilder } from "@a2a-js/sdk/server/express";
+import { Role, TaskState, type Task } from "@a2a-js/sdk";
 import { ClientFactory, DefaultAgentCardResolver, JsonRpcTransportFactory, RestTransportFactory } from "@a2a-js/sdk/client";
 import { A2ABridge, cardForTunnel, exposedTarget } from "./bridge.js";
+import { startEchoAgent } from "./echo.fixture.js";
+import { a2aCard, a2aSend, a2aTask, bridgeFor } from "./client.js";
 
 const TOKEN = "bridge-token-0123456789";
 const cleanup: Array<() => unknown> = [];
@@ -18,65 +16,8 @@ afterEach(async () => {
   for (const f of cleanup.splice(0).reverse()) await f();
 });
 
-const text = (m: Message | undefined) => (m?.parts ?? []).map((p) => (p.content?.$case === "text" ? p.content.value : "")).join("");
 
-/** A real A2A v1.0 agent, built with Google's SDK: replies "echo: <text>" as an artifact. */
-async function echoAgent(): Promise<string> {
-  const executor: AgentExecutor = {
-    cancelTask: async () => {},
-    async execute(ctx, bus) {
-      const { taskId, contextId, userMessage } = ctx;
-      const now = () => new Date().toISOString();
-      bus.publish(AgentEvent.task({ id: taskId, contextId, status: { state: TaskState.TASK_STATE_SUBMITTED, timestamp: now(), message: undefined }, artifacts: [], history: [userMessage], metadata: {} }));
-      bus.publish(AgentEvent.statusUpdate({ taskId, contextId, status: { state: TaskState.TASK_STATE_WORKING, timestamp: now(), message: undefined }, metadata: {} }));
-      const input = text(userMessage);
-      const reply = input.startsWith("big:") ? "x".repeat(Number(input.slice(4))) : `echo: ${input}`;
-      bus.publish(
-        AgentEvent.artifactUpdate({
-          taskId,
-          contextId,
-          artifact: { artifactId: "a1", name: "reply", description: "", parts: [{ content: { $case: "text", value: reply }, metadata: undefined, filename: "", mediaType: "text/plain" }], metadata: {}, extensions: [] },
-          append: false,
-          lastChunk: true,
-          metadata: {},
-        }),
-      );
-      bus.publish(AgentEvent.statusUpdate({ taskId, contextId, status: { state: TaskState.TASK_STATE_COMPLETED, timestamp: now(), message: undefined }, metadata: {} }));
-      bus.finished();
-    },
-  };
-  const app = express();
-  const server: Server = await new Promise((r) => {
-    const s = app.listen(0, "127.0.0.1", () => r(s));
-  });
-  const port = (server.address() as AddressInfo).port;
-  const card: AgentCard = {
-    name: "Echo",
-    description: "Echoes text",
-    supportedInterfaces: [
-      { url: `http://localhost:${port}/a2a/jsonrpc`, protocolBinding: "JSONRPC", tenant: "", protocolVersion: A2A_PROTOCOL_VERSION },
-      { url: `http://localhost:${port}/a2a/rest`, protocolBinding: "HTTP+JSON", tenant: "", protocolVersion: A2A_PROTOCOL_VERSION },
-      { url: `localhost:${port + 1}`, protocolBinding: "GRPC", tenant: "", protocolVersion: A2A_PROTOCOL_VERSION },
-    ],
-    provider: undefined,
-    version: "1.0.0",
-    capabilities: { streaming: true, pushNotifications: true, extensions: [], extendedAgentCard: false },
-    securitySchemes: {},
-    securityRequirements: [],
-    defaultInputModes: ["text"],
-    defaultOutputModes: ["text"],
-    skills: [],
-    documentationUrl: "",
-    signatures: [],
-  } as unknown as AgentCard;
-  const handler = new DefaultRequestHandler(card, new InMemoryTaskStore(), executor);
-  app.use(`/${AGENT_CARD_PATH}`, agentCardHandler({ agentCardProvider: handler }));
-  app.use("/a2a/jsonrpc", jsonRpcHandler({ requestHandler: handler, userBuilder: UserBuilder.noAuthentication }));
-  app.use("/a2a/rest", restHandler({ requestHandler: handler, userBuilder: UserBuilder.noAuthentication }));
-  app.get("/secret", (_req, res) => void res.send("should never be reachable"));
-  cleanup.push(() => new Promise((r) => server.close(r)));
-  return `http://127.0.0.1:${port}`;
-}
+const echoAgent = () => startEchoAgent(cleanup);
 
 async function setup(o: { trustCaller?: "verified" | "unverified"; acceptTimeoutMs?: number } = {}) {
   const bus = new MemoryBus();
@@ -200,4 +141,80 @@ describe("A2A over Whisper", () => {
     );
     expect(c).toEqual({ url: "/a2a/v1", preferredTransport: "JSONRPC", additionalInterfaces: [{ url: "/a2a/v1", transport: "JSONRPC" }], security: [], securitySchemes: {} });
   });
+
+  it("calls a contact's agent from code with Google's client over the tunnel, and finds who exposes one", async () => {
+    const bus = new MemoryBus();
+    const mk = async (name: string) => {
+      const a = await WhisperAgent.start({ name, store: new MemoryStore(), transports: [new MemoryTransport(bus)] });
+      cleanup.push(() => a.stop());
+      return a;
+    };
+    const [me, owner, plain] = [await mk("me"), await mk("owner"), await mk("plain")];
+    for (const [x, y] of [[me, owner], [owner, me], [me, plain], [plain, me]] as const) await x.addContact(y.cardString, { trust: "verified" });
+    const agentUrl = await echoAgent();
+    const exposing = bridgeFor(owner);
+    exposing.setExpose({ url: `${agentUrl}/a2a` });
+    bridgeFor(plain); // a bridge that exposes nothing answers at once
+    const mine = bridgeFor(me);
+    cleanup.push(() => [mine, exposing, bridgeFor(plain)].forEach((b) => b.stop()));
+    expect(bridgeFor(me)).toBe(mine);
+    expect(() => new A2ABridge(me, { token: null }).start()).toThrow(/already/);
+    const calls: string[] = [];
+    exposing.onCall((c) => calls.push(`${c.direction} ${c.method} ${c.path} ${c.status}`));
+
+    expect((await a2aCard(mine, "owner"))?.name).toBe("Echo");
+    const t0 = Date.now();
+    expect(await a2aCard(mine, "plain")).toBeUndefined();
+    expect(Date.now() - t0).toBeLessThan(2000);
+
+    const r = await a2aSend(mine, "owner", { text: "from code" });
+    expect(r).toMatchObject({ state: "completed", pending: false, artifacts: ["reply: echo: from code"] });
+    expect((await a2aTask(mine, "owner", r.taskId!)).state).toBe("completed");
+    expect(calls).toContain("in POST /a2a/jsonrpc 200");
+  });
+
+  it("an allow list matches the names you gave contacts, never the name a card claims", async () => {
+    const bus = new MemoryBus();
+    const mk = async (name: string) => {
+      const a = await WhisperAgent.start({ name, store: new MemoryStore(), transports: [new MemoryTransport(bus)] });
+      cleanup.push(() => a.stop());
+      return a;
+    };
+    const [owner, real, fake] = [await mk("owner"), await mk("lead"), await mk("lead")];
+    const exposing = bridgeFor(owner);
+    exposing.setExpose({ url: `${await echoAgent()}/a2a`, allow: ["lead"] });
+    await owner.addContact(real.cardString, { alias: "lead", trust: "verified" });
+    await owner.addContact(fake.cardString, { trust: "verified" }); // calls itself "lead", but we never named it
+    for (const x of [real, fake]) await x.addContact(owner.cardString, { alias: "owner", trust: "verified" });
+    const [rb, fb] = [bridgeFor(real), bridgeFor(fake)];
+    cleanup.push(() => [exposing, rb, fb].forEach((b) => b.stop()));
+    expect((await a2aSend(rb, "owner", { text: "ok" })).state).toBe("completed");
+    await expect(a2aSend(fb, "owner", { text: "let me in" })).rejects.toThrow(/403|not allowed/);
+  });
+
+  it("polls agents that can't stream, and hands back a task that outlasts the wait", async () => {
+    const bus = new MemoryBus();
+    const mk = async (name: string) => {
+      const a = await WhisperAgent.start({ name, store: new MemoryStore(), transports: [new MemoryTransport(bus)] });
+      cleanup.push(() => a.stop());
+      return a;
+    };
+    const [me, s1, s2] = [await mk("me"), await mk("s1"), await mk("s2")];
+    for (const x of [s1, s2]) {
+      await me.addContact(x.cardString, { trust: "verified" });
+      await x.addContact(me.cardString, { trust: "verified" });
+    }
+    const [b1, b2, mine] = [bridgeFor(s1), bridgeFor(s2), bridgeFor(me)];
+    cleanup.push(() => [b1, b2, mine].forEach((b) => b.stop()));
+    b1.setExpose({ url: `${await startEchoAgent(cleanup, { streaming: false })}/a2a` });
+    b2.setExpose({ url: `${await startEchoAgent(cleanup)}/a2a` });
+    expect(await a2aSend(mine, "s1", { text: "polled" })).toMatchObject({ state: "completed", artifacts: ["reply: echo: polled"] });
+    for (const who of ["s1", "s2"]) {
+      const r = await a2aSend(mine, who, { text: "slow:1500 later", waitMs: 300 });
+      expect(r.pending, who).toBe(true);
+      await new Promise((res) => setTimeout(res, 1800));
+      expect(await a2aTask(mine, who, r.taskId!)).toMatchObject({ state: "completed", artifacts: ["reply: echo: later"] });
+    }
+  });
 });
+

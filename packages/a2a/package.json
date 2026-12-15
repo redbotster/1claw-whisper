@@ -25,10 +25,10 @@
     "@1claw/whisper-transport-memory": "workspace:*",
     "@1claw/whisper-transport-logos": "workspace:*",
     "@hono/node-server": "^2.1.12",
-    "hono": "^5.0.3"
+    "hono": "^5.0.3",
+    "@a2a-js/sdk": "^1.3.0"
   },
   "devDependencies": {
-    "@a2a-js/sdk": "^1.3.0",
     "express": "^5.1.0",
     "@types/express": "^5.0.0"
   },

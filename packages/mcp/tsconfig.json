@@ -3,5 +3,5 @@
   "compilerOptions": { "rootDir": "src", "outDir": "dist" },
   "include": ["src"],
   "exclude": ["src/**/*.test.ts"],
-  "references": [{ "path": "../core" },{ "path": "../sdk" },{ "path": "../transport-logos" },{ "path": "../transport-memory" }]
+  "references": [{ "path": "../core" },{ "path": "../sdk" },{ "path": "../transport-logos" },{ "path": "../transport-memory" },{ "path": "../a2a" }]
 }

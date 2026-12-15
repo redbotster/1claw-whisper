@@ -226,3 +226,73 @@ policy:
     expect(await desktop.pendingApprovals()).toEqual([]);
   }, 40_000);
 });
+
+describe("A2A agents in whisper up (a2a: in team.yml)", () => {
+  it("serves one machine's A2A agent to the team; machines paired before it was added learn it", async () => {
+    const { startEchoAgent } = await import("../../a2a/src/echo.fixture.js");
+    const { a2aSend, bridgeFor } = await import("@1claw/whisper-a2a");
+    const stops: Array<() => unknown> = [];
+    const url = await startEchoAgent(stops);
+    const bus = new MemoryBus();
+    const { root, clone } = repo();
+    const transport = () => new MemoryTransport(bus);
+    const yaml = "lead: lead\nagents:\n  lead: { machine: laptop }\n  dev: { machine: desktop }\ntasks: []\n";
+    const before = parseTeam(yaml);
+    const after = parseTeam(`${yaml}a2a:\n  echo: { machine: desktop, url: "${url}/a2a", description: Repeats what you say }\n`);
+    expect(after.a2a?.echo).toMatchObject({ machine: "desktop", allow: "team" });
+    const mk = (machine: string, team: typeof before, joinCode?: string) =>
+      new TeamHost({ repoDir: join(root, machine), slug: "acme/a2a", team, machine, env: { WHISPER_HOME: join(root, `home-${machine}`) }, transport, agentCommand: fakeAgent, worktrees: false, joinCode });
+    clone("laptop");
+    clone("desktop");
+
+    // Pair first, without the A2A agent.
+    let laptop = mk("laptop", before);
+    const codes: string[] = [];
+    laptop.on("invite", (i) => codes.push(i.code));
+    await laptop.start();
+    let desktop = mk("desktop", before, codes[0]);
+    await desktop.start();
+    const lead = () => laptop.agents.get("lead")!.agent;
+    await until(async () => (await lead().contacts()).some((c) => c.alias === "dev"));
+    await desktop.stop();
+    await laptop.stop();
+
+    // Add it to team.yml and restart both: no new pairing, the desktop tells the laptop about it.
+    laptop = mk("laptop", after);
+    desktop = mk("desktop", after);
+    hosts.push(laptop, desktop);
+    const logs: string[] = [];
+    desktop.on("log", (t) => logs.push(t));
+    await laptop.start();
+    await desktop.start();
+    expect(desktop.services.get("echo")).toBeDefined();
+    await until(async () => (await lead().contacts()).some((c) => c.alias === "echo" && c.trust === "verified"));
+
+    const r = await a2aSend(bridgeFor(lead()), "echo", { text: "hi from the laptop" });
+    expect(r).toMatchObject({ state: "completed", artifacts: ["reply: echo: hi from the laptop"] });
+    expect(desktop.services.get("echo")!.calls).toBeGreaterThan(0);
+    expect(desktop.services.get("echo")!.last?.by).toBe("lead");
+    expect(logs.some((l) => /A2A lead → echo/.test(l))).toBe(true);
+
+    // Only the team: an outsider that pairs with echo is still refused.
+    const { WhisperAgent } = await import("@1claw/whisper-sdk");
+    const { MemoryStore } = await import("@1claw/whisper-core");
+    const outsider = await WhisperAgent.start({ name: "outsider", store: new MemoryStore(), transports: [new MemoryTransport(bus)] });
+    stops.push(() => outsider.stop());
+    const echoAgent = desktop.services.get("echo")!.agent;
+    await outsider.addContact(echoAgent.cardString, { trust: "verified" });
+    await echoAgent.addContact(outsider.cardString, { trust: "verified" });
+    await expect(a2aSend(bridgeFor(outsider), "echo", { text: "let me in" })).rejects.toThrow(/403|not allowed/);
+    for (const f of stops.reverse()) await f();
+  }, 40_000);
+
+  it("rejects bad a2a: entries", () => {
+    const base = "lead: a\nagents:\n  a: { machine: m }\n  b: { machine: n }\n";
+    expect(() => parseTeam(`${base}a2a:\n  a: { machine: m, url: "http://x" }\n`)).toThrow(/already an agent/);
+    expect(() => parseTeam(`${base}a2a:\n  s: { url: "http://x" }\n`)).toThrow(/machine is required/);
+    expect(() => parseTeam(`${base}a2a:\n  s: { machine: z, url: "http://x" }\n`)).toThrow(/runs none/);
+    expect(() => parseTeam(`${base}a2a:\n  s: { machine: m, url: "ftp://x" }\n`)).toThrow(/http/);
+    expect(() => parseTeam(`${base}a2a:\n  s: { machine: m, url: "http://x", token: abc }\n`)).toThrow(/unknown key/);
+    expect(parseTeam("lead: a\nagents:\n  a: { machine: m }\na2a:\n  s: http://localhost:1\n").a2a?.s).toMatchObject({ machine: "m", url: "http://localhost:1", allow: "team" });
+  });
+});

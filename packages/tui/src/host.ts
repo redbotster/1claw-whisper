@@ -6,10 +6,11 @@ import { homedir } from "node:os";
 import { join, relative } from "node:path";
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
-import { TransportHub, type ContactCard, type Transport } from "@1claw/whisper-core";
+import { decodeCard, encodeCard, TransportHub, type ContactCard, type Transport } from "@1claw/whisper-core";
+import { bridgeFor, type A2ABridge, type A2ACall } from "@1claw/whisper-a2a";
 import {
-  acceptInvite, agentFromEnv, agentsOn, briefFor, Coordinator, createInvite, Emitter, machinesOf, mergeQueue, operatorName, policyHash, resumeInvites, teamByName,
-  type Board, type GroupInfo, type PresenceEntry, type TeamByName, type TeamSpec, type WhisperAgent,
+  a2aOn, acceptInvite, agentFromEnv, agentsOn, briefFor, Coordinator, createInvite, Emitter, machinesOf, mergeQueue, operatorName, policyHash, resumeInvites, teamByName,
+  type Board, type GroupInfo, type PresenceEntry, type StoredMessage, type TeamA2ASpec, type TeamByName, type TeamSpec, type WhisperAgent,
 } from "@1claw/whisper-sdk";
 import { agentFiles, claudeSettings, ensureSigningKey, guardStateFor, registerSigningKey, setupWorktreeGit, signingWorks, withQueue, writeJsonAtomic, type AgentFiles } from "./guardrails.js";
 import type { GuardState } from "./guard.js";
@@ -89,6 +90,19 @@ type HostEvents = {
   invite: [{ machine: string; code: string; command: string }];
 };
 
+/** An A2A agent this machine serves to the team (a2a: in team.yml), under its own Whisper identity. */
+export interface HostedService {
+  name: string;
+  spec: TeamA2ASpec;
+  agent: WhisperAgent;
+  bridge: A2ABridge;
+  calls: number;
+  last?: A2ACall & { at: number; by: string };
+}
+
+/** A DM with the cards of a machine's A2A services, so machines paired before a service was added learn it. */
+export const TEAM_CARDS = "team.cards";
+
 const MAX_LINES = 300;
 const MAX_RESTARTS = 2;
 
@@ -107,6 +121,10 @@ export class TeamHost extends Emitter<HostEvents> {
   readonly invites = new Map<string, string>();
   /** The person at this machine's TUI: approves human stages. Agents never get its key. */
   operator?: WhisperAgent;
+  /** The A2A agents this machine serves. */
+  readonly services = new Map<string, HostedService>();
+  /** Recent A2A calls made or served by this machine's identities, newest last. */
+  readonly a2aCalls: Array<A2ACall & { at: number; who: string; peerName: string }> = [];
   readonly policyHash?: string;
   /** Problems setting up the guardrails, shown in the TUI. */
   readonly issues: string[] = [];
@@ -134,19 +152,112 @@ export class TeamHost extends Emitter<HostEvents> {
   private changed() {
     this.emit("change");
   }
+  /** A local identity's profile directory. */
+  profilePath(name: string) {
+    return join(this.home, this.profileOf(name));
+  }
   profileOf(name: string) {
     return `${this.o.slug.replace(/[^A-Za-z0-9._-]/g, "_")}.${name}`;
   }
   /** Team member names and the operators of the team's machines. */
   private isTeamName(n: string) {
-    return !!this.o.team.agents[n] || machinesOf(this.o.team).some((m) => operatorName(m) === n);
+    return !!this.o.team.agents[n] || !!this.o.team.a2a?.[n] || machinesOf(this.o.team).some((m) => operatorName(m) === n);
   }
   private get operatorNames() {
     return machinesOf(this.o.team).map(operatorName);
   }
-  /** Every Whisper identity this host runs: the agents and the operator. */
+  /** Every Whisper identity this host runs: the agents, the operator and the A2A services. */
   private get identities(): WhisperAgent[] {
-    return [...[...this.agents.values()].map((h) => h.agent), ...(this.operator ? [this.operator] : [])];
+    return [...[...this.agents.values()].map((h) => h.agent), ...(this.operator ? [this.operator] : []), ...[...this.services.values()].map((s) => s.agent)];
+  }
+
+  /** Who may call a service: "team" means this team's agents and operators. */
+  private allowFor(spec: TeamA2ASpec) {
+    return spec.allow === "team" ? [...Object.keys(this.o.team.agents), ...this.operatorNames] : spec.allow;
+  }
+
+  private async startServices(env: Record<string, string | undefined>, home: string, logger: (n: string) => { debug(): void; warn(m: string): void }) {
+    for (const name of a2aOn(this.o.team, this.o.machine)) {
+      const spec = this.o.team.a2a![name]!;
+      const agent = await agentFromEnv({
+        env: { ...env, WHISPER_HOME: home, WHISPER_PROFILE: this.profileOf(name), WHISPER_NAME: name, WHISPER_FRAMEWORK: "a2a", WHISPER_CAPABILITIES: "a2a", WHISPER_TRANSPORTS: "hub" },
+        transports: { hub: () => this.hub!.view() },
+        logger: logger(name),
+      });
+      const headers: Record<string, string> = {};
+      for (const line of (spec.headersEnv ? (env[spec.headersEnv] ?? "") : "").split("\n")) {
+        const i = line.indexOf(":");
+        if (i > 0) headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+      }
+      if (spec.headersEnv && !Object.keys(headers).length) this.log(`${name}: ${spec.headersEnv} is not set, so no credentials are sent to ${spec.url}`, "warn");
+      const bridge = bridgeFor(agent);
+      bridge.setExpose({ url: spec.url, allow: this.allowFor(spec), headers });
+      this.services.set(name, { name, spec, agent, bridge, calls: 0 });
+      this.log(`${name}: serving the A2A agent at ${spec.url} to ${spec.allow === "team" ? "the team" : Array.isArray(spec.allow) ? spec.allow.join(", ") : `${spec.allow} contacts`}`, "good");
+      // Check it's there now, rather than at the first call.
+      void fetch(new URL("/.well-known/agent-card.json", spec.url), { signal: AbortSignal.timeout(5000) })
+        .then((r) => (r.ok ? undefined : this.log(`${name}: ${spec.url} has no agent card (HTTP ${r.status}): is the A2A agent running?`, "warn")))
+        .catch(() => this.log(`${name}: can't reach ${spec.url}: start the A2A agent, or fix a2a.${name}.url in team.yml`, "warn"));
+    }
+  }
+
+  /** Every identity answers A2A calls (an agent that exposes nothing says so at once) and reports its calls. */
+  private watchA2A(a: WhisperAgent) {
+    const b = bridgeFor(a);
+    b.onCall((c) => void this.recordCall(a, c));
+  }
+  private lastLogged = new Map<string, number>();
+  private async recordCall(a: WhisperAgent, c: A2ACall) {
+    const peerName = (await a.getContact(c.peer).catch(() => undefined))?.alias ?? c.peer.slice(0, 12);
+    const who = a.identity.name;
+    this.a2aCalls.push({ ...c, at: Date.now(), who, peerName });
+    if (this.a2aCalls.length > 50) this.a2aCalls.shift();
+    const svc = this.services.get(who);
+    if (svc && c.direction === "in") {
+      svc.calls++;
+      svc.last = { ...c, at: Date.now(), by: peerName };
+    }
+    // One line per caller and service every 30 s: an A2A task is several calls (card, send, polls).
+    const key = `${c.direction}|${who}|${c.peer}`;
+    // Asking a contact that exposes nothing is how agents look for A2A agents: not a problem.
+    if (c.status === 404 && c.path.startsWith("/.well-known/")) return;
+    const failed = c.status === 0 || c.status >= 400;
+    if (!failed && Date.now() - (this.lastLogged.get(key) ?? 0) < 30_000) return this.changed();
+    this.lastLogged.set(key, Date.now());
+    const what = c.direction === "in" ? `${peerName} → ${who}` : `${who} → ${peerName}`;
+    this.log(`A2A ${what}: ${c.method} ${c.path} ${c.status || "no answer"}${c.error ? ` (${c.error.slice(0, 120)})` : ` in ${(c.ms / 1000).toFixed(1)} s`}`, failed ? "warn" : "info");
+    this.changed();
+  }
+
+  /** Tell the other machines' identities about this machine's services. */
+  private async announceServices() {
+    if (!this.services.size) return;
+    const cards = [...this.services.values()].map((s) => encodeCard(s.agent.card));
+    for (const c of await this.primary.agent.contacts()) {
+      const n = c.alias ?? "";
+      if (c.trust !== "verified" || this.local.includes(n) || !this.isTeamName(n) || this.services.has(n)) continue;
+      if (this.o.team.a2a?.[n]) continue;
+      await this.primary.agent.send(c.card.id, TEAM_CARDS, { cards }).catch(() => undefined);
+    }
+  }
+  /** Service cards from a verified teammate's machine: trusted for every identity here. */
+  private async onTeamCards(a: WhisperAgent, s: StoredMessage) {
+    if (s.message.type !== TEAM_CARDS || s.direction !== "in") return;
+    void a.markRead([s.message.id]).catch(() => undefined);
+    const from = await a.getContact(s.message.from);
+    const machine = from && from.trust === "verified" ? this.o.team.agents[from.alias ?? ""]?.machine : undefined;
+    if (!machine || machine === this.o.machine) return;
+    const cards = (s.message.body as { cards?: unknown })?.cards;
+    for (const raw of Array.isArray(cards) ? cards.slice(0, 20) : []) {
+      let card: ContactCard;
+      try {
+        card = decodeCard(String(raw));
+      } catch {
+        continue;
+      }
+      if (this.o.team.a2a?.[card.name]?.machine !== machine) continue;
+      for (const id of this.identities) if (!(await id.getContact(card.id))) await this.trust(id, card);
+    }
   }
 
   async start(): Promise<void> {
@@ -186,13 +297,24 @@ export class TeamHost extends Emitter<HostEvents> {
     }
     this.operator.on("group", () => void this.changedSoon());
     this.operator.on("message", () => this.boardChanged());
+    await this.startServices(env, home, logger);
+    for (const a of this.identities) {
+      this.watchA2A(a);
+      a.on("message", (m) => void this.onTeamCards(a, m));
+    }
     if (this.o.worktrees !== false) for (const h of this.agents.values()) await this.setupGuardrails(h);
     // Teammates on this machine (and its operator) know each other.
     for (const a of this.identities) for (const b of this.identities) if (a !== b) await this.trust(a, b.card);
+    // And every identity, including one added since the last start (an A2A service), knows the remote teammates.
+    for (const c of await this.primary.agent.contacts()) {
+      if (c.trust !== "verified" || !this.isTeamName(c.alias ?? "") || this.local.includes(c.alias ?? "")) continue;
+      for (const a of this.identities) if (a !== this.primary.agent && !(await a.getContact(c.card.id))?.alias) await this.trust(a, c.card);
+    }
     this.log(`${this.local.join(", ")} ready on ${this.o.machine} (one shared ${inner.name} connection)`, "good");
 
     await this.pair();
     await this.ensureProject();
+    await this.announceServices();
     for (const h of this.agents.values()) await this.maybeStart(h);
     this.changed();
   }
@@ -364,6 +486,7 @@ export class TeamHost extends Emitter<HostEvents> {
     for (const a of this.identities) for (const c of remote) await this.trust(a, c);
     this.log(`${how}: ${remote.map((c) => c.name).join(", ") || "no team members"}${ignored.length ? ` (ignored: ${ignored.map((c) => c.name).join(", ")})` : ""}`, "good");
     await this.ensureProject();
+    await this.announceServices();
     this.changed();
   }
 
@@ -678,6 +801,29 @@ export class TeamHost extends Emitter<HostEvents> {
       await h.agent.stop().catch(() => {});
     }
     await this.operator?.stop().catch(() => {});
+    for (const s of this.services.values()) {
+      s.bridge.stop();
+      await s.agent.stop().catch(() => {});
+    }
+  }
+
+  /** A one-time code an outside A2A bridge (whisper-a2a --join) uses to pair with one of this machine's identities. */
+  async a2aInvite(name: string): Promise<string> {
+    const a = this.identityByName(name);
+    const inv = await createInvite(a, { label: `${this.o.slug} ${name}` });
+    void inv.joined.then((r) => this.log(`${name}: paired with ${r.peer.card.name} (an outside A2A bridge)`, "good")).catch(() => undefined);
+    return inv.code;
+  }
+  /** Pairs one of this machine's identities with an outside A2A bridge's code, so that agent can call it. */
+  async a2aJoin(name: string, code: string) {
+    const r = await acceptInvite(this.identityByName(name), code, { timeoutMs: 120_000 });
+    this.log(`${name}: paired with ${r.peer.card.name}; it can call its A2A agent with whisper_a2a_send contact=${r.peer.alias ?? r.peer.card.name}`, "good");
+    return r.peer.card.name;
+  }
+  private identityByName(name: string): WhisperAgent {
+    const a = this.identities.find((x) => x.identity.name === name);
+    if (!a) throw new Error(`no identity "${name}" on this machine (${this.identities.map((x) => x.identity.name).join(", ")})`);
+    return a;
   }
 }
 

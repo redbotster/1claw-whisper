@@ -7,6 +7,7 @@ import { fingerprint } from "@1claw/whisper-core";
 import { Coordinator, type Board, type WhisperAgent, type WireEvent } from "@1claw/whisper-sdk";
 import { renderFrame, type FrameState, type Line, type Style } from "./render.js";
 import type { TeamHost } from "./host.js";
+import type { A2AEndpoint } from "./a2a.js";
 import type { UpdateInfo } from "./upgrade.js";
 
 const HELP = [
@@ -21,6 +22,10 @@ const HELP = [
   "/claim <path...>           claim files/dirs       /release           release your claims",
   "/done <taskId> <summary>   complete a task (add a PR URL in the summary)",
   "/mcp                       connect a coding agent (Claude Code etc.) to this identity",
+  "/a2a                       Google A2A: your endpoint, what you expose, recent calls",
+  "/a2a expose <url> [verified|any|names]   serve an A2A agent to your contacts      /a2a off  stop",
+  "/a2a agents                your contacts' A2A agents     /a2a send <contact> <text>  give one a task",
+  "/a2a invite  /a2a join <code>   pair with a whisper-a2a bridge (whisper-a2a --join / --invite)",
   "/raw                       also show other agents' traffic in our shared inbox bucket",
   "/upgrade [force]           pull the latest Whisper, rebuild, and restart in place (identity and contacts kept);",
   "                           force: rebuild and restart even with nothing to pull or with local changes (left alone)",
@@ -35,6 +40,8 @@ const HOST_HELP = [
   "/invite [machine]          a new pairing code for another machine         /join <code>  pair with the lead's machine",
   "/approve <pr> [note]       pass a PR's human stage (you, not an agent)     /reject <pr> <why>  send it back",
   "/policy                    the guardrails this machine enforces, and any problems with them",
+  "/a2a invite [name]         a code an outside whisper-a2a bridge joins to call a2a: services (or name)",
+  "/a2a join <code> [agent]   let a local agent (default: this machine's first) call an outside A2A agent",
   "Messages you type go from this machine's first agent (the lead, if it runs here).",
   "",
 ];
@@ -56,6 +63,8 @@ export interface TuiOptions {
   };
   /** whisper up: this process hosts several agents of a team; `agent` is the primary one. */
   host?: TeamHost;
+  /** The local A2A endpoint (Google's Agent2Agent protocol): this identity's (or, in whisper up, the operator's). */
+  a2a?: A2AEndpoint;
   /** Self-upgrade for a git checkout. */
   upgrade?: {
     dir: string;
@@ -143,6 +152,20 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
     if (pend.length) {
       lines.push([["", ""]], [["NEEDS YOUR APPROVAL", "bold"]]);
       for (const p of pend) lines.push([[` #${p.number} `, "cyan"], [`${p.title ?? ""} by ${p.author}`, ""], [p.also.length ? `  (also waiting for ${p.also.join("; ")})` : "  (everything else passed)", "gray"], [`  /approve ${p.number}`, "cyan"]]);
+    }
+    const svcs = Object.entries(host.team.a2a ?? {});
+    if (svcs.length) {
+      lines.push([["", ""]], [["A2A AGENTS", "bold"], ["  (team.yml a2a:; agents call them with whisper_a2a_send)", "gray"]]);
+      for (const [n, spec] of svcs) {
+        const here = host.services.get(n);
+        lines.push([
+          ["  ", ""],
+          [n.padEnd(10), "bold"],
+          [`${spec.machine.padEnd(9)} `, "gray"],
+          [here ? `${spec.url}  ` : "served elsewhere  ", here ? "" : "gray"],
+          [here ? `${here.calls} call${here.calls === 1 ? "" : "s"}${here.last ? `, last by ${here.last.by} ${ago(here.last.at)} ago` : ""}` : "", "gray"],
+        ]);
+      }
     }
     if (host.issues.length) {
       lines.push([["", ""]], [["GUARDRAIL PROBLEMS", "bold"]]);
@@ -319,6 +342,117 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
     enterAlt();
   };
 
+  // ---------------------------------------------------------------- A2A
+  const a2aLocal: Array<{ text: string; at: number }> = [];
+  if (o.a2a && !host) {
+    // In whisper up the host logs calls; here, say when a contact uses the agent we expose.
+    o.a2a.bridge.onCall((c) => {
+      const who = names.get(c.peer) ?? `${c.peer.slice(0, 12)}…`;
+      const text = `A2A ${c.direction === "in" ? `${who} → your agent` : `you → ${who}`}: ${c.method} ${c.path} ${c.status || "no answer"}${c.error ? ` (${c.error.slice(0, 100)})` : ""}`;
+      a2aLocal.push({ text, at: Date.now() });
+      if (a2aLocal.length > 20) a2aLocal.shift();
+      if (c.direction === "in" && !c.path.startsWith("/.well-known/")) notice(text, c.status >= 400 || !c.status ? "yellow" : "gray");
+    });
+  }
+  const a2aCommand = async (args: string[]) => {
+    const a = o.a2a;
+    if (!a) throw new Error("A2A is off in this TUI (WHISPER_A2A=0)");
+    const { a2aCard, a2aSend, parseAllowArg } = await a2aTools();
+    const sub = args[0] ?? "";
+    const me = a.agent;
+    if (!sub || sub === "status") {
+      const svcs = host ? Object.entries(host.team.a2a ?? {}) : [];
+      const exposed = a.bridge.exposed;
+      const recent = host ? host.a2aCalls.slice(-8).map((c) => `${new Date(c.at).toLocaleTimeString()}  ${c.direction === "in" ? `${c.peerName} → ${c.who}` : `${c.who} → ${c.peerName}`}  ${c.method} ${c.path}  ${c.status || "no answer"}`) : a2aLocal.slice(-8).map((c) => `${new Date(c.at).toLocaleTimeString()}  ${c.text}`);
+      leaveAlt();
+      return pressEnter(
+        [
+          "",
+          "\x1b[1mA2A (Google's Agent2Agent protocol) over Whisper\x1b[0m",
+          "",
+          `Your contacts' A2A agents, as normal A2A agents on this machine (calls go out as ${me.identity.name}):`,
+          `  ${a.url}/agents/<contact>/          agent card: …/<contact>/.well-known/agent-card.json`,
+          `  Authorization: Bearer ${a.token}`,
+          `  curl -H "Authorization: Bearer ${a.token}" ${a.url}/agents`,
+          "",
+          host
+            ? svcs.length
+              ? ["Served to the team (a2a: in team.yml):", ...svcs.map(([n, sp]) => `  ${n.padEnd(12)} ${sp.machine === host.o.machine ? `${sp.url}, ${host.services.get(n)?.calls ?? 0} calls` : `on ${sp.machine}`}${sp.description ? `  ${sp.description}` : ""}`)].join("\n")
+              : "No A2A agents in team.yml. Add an a2a: section (see the README) to serve one to the team."
+            : exposed
+              ? `You expose ${exposed.url} to ${exposed.allow === "any" ? "any contact" : Array.isArray(exposed.allow) ? exposed.allow.join(", ") : "verified contacts"}.  /a2a off stops it.`
+              : "You expose no A2A agent.  /a2a expose <url> serves one to your contacts.",
+          "",
+          recent.length ? ["Recent calls:", ...recent.map((r) => `  ${r}`)].join("\n") : "No calls yet.",
+          "",
+          "Outside bridges: whisper-a2a --join <code from /a2a invite>, or /a2a join <code from whisper-a2a --invite>.",
+        ].join("\n"),
+      );
+    }
+    if (sub === "expose") {
+      if (!args[1]) throw new Error("usage: /a2a expose <url> [verified|any|alice,bob]");
+      await a.setExpose({ url: args[1], allow: parseAllowArg(args[2]) });
+      return notice(`Serving the A2A agent at ${args[1]} to ${args[2] ?? "verified"} contacts. They reach it with whisper-a2a or whisper_a2a_send.`, "green");
+    }
+    if (sub === "off") {
+      await a.setExpose(undefined);
+      return notice("No longer serving an A2A agent.", "gray");
+    }
+    if (sub === "invite") {
+      let code: string;
+      if (host) {
+        const name = args[1] ?? [...host.services.keys()][0];
+        if (!name) throw new Error("this machine serves no A2A agents: /a2a invite <name> picks an identity");
+        code = await host.a2aInvite(name);
+        notice(`Pairing code for ${name} (valid 24 h). On the other side: whisper-a2a --join ${code}`, "cyan");
+      } else {
+        const { createInvite } = await import("@1claw/whisper-sdk");
+        const inv = await createInvite(me, { label: "A2A" });
+        code = inv.code;
+        void inv.joined.then((r) => notice(`A2A: paired with ${r.peer.card.name}`, "green")).catch(() => undefined);
+        notice(`Pairing code (valid 24 h). On the other side: whisper-a2a --join ${code}`, "cyan");
+      }
+      if (await copy(code)) notice("(code copied)", "gray");
+      return;
+    }
+    if (sub === "join") {
+      if (!args[1]) throw new Error(host ? "usage: /a2a join <code> [agent]" : "usage: /a2a join <code>");
+      notice("pairing…", "gray");
+      if (host) {
+        const who = args[2] ?? host.primary.name;
+        const peer = await host.a2aJoin(who, args[1]);
+        return notice(`${who} can now call ${peer}'s A2A agent (whisper_a2a_send contact=${peer}).`, "green");
+      }
+      const { acceptInvite } = await import("@1claw/whisper-sdk");
+      const r = await acceptInvite(me, args[1], { timeoutMs: 120_000 });
+      await refreshNames();
+      return notice(`Paired with ${r.peer.card.name}: ${a.url}/agents/${encodeURIComponent(r.peer.alias ?? r.peer.card.name)}/  (or /a2a send ${r.peer.alias ?? r.peer.card.name} <text>)`, "green");
+    }
+    if (sub === "agents") {
+      notice("asking your contacts (a few seconds)…", "gray");
+      const contacts = (await me.contacts()).filter((c) => c.trust !== "blocked");
+      const found = (await Promise.all(contacts.map(async (c) => ({ c, card: await a2aCard(a.bridge, c.card.id) })))).filter((f) => f.card);
+      if (!found.length) return notice("None of your contacts expose an A2A agent right now.", "yellow");
+      for (const f of found) notice(`A2A ${f.c.alias ?? f.c.card.name}: ${f.card!.name}${f.card!.description ? ` (${f.card!.description})` : ""}${f.card!.skills?.length ? `; skills: ${f.card!.skills.map((x) => x.name).join(", ")}` : ""}`, "cyan");
+      return;
+    }
+    if (sub === "send") {
+      const contact = args[1];
+      const text = args.slice(2).join(" ");
+      if (!contact || !text) throw new Error("usage: /a2a send <contact> <text>");
+      notice(`A2A → ${contact}: ${text}`, "gray");
+      const r = await a2aSend(a.bridge, contact, { text, waitMs: 120_000 });
+      const out = [r.message, ...r.artifacts].filter(Boolean).join("  ·  ") || "(no content)";
+      return notice(`A2A ${contact} [${r.state}${r.pending ? `, still running: task ${r.taskId}` : ""}]: ${out.slice(0, 2000)}`, r.state === "completed" || r.state === "message" ? "green" : "yellow");
+    }
+    throw new Error("usage: /a2a [expose <url> [allow] | off | agents | send <contact> <text> | invite | join <code>]");
+  };
+  const a2aTools = async () => {
+    const m = await import("@1claw/whisper-a2a");
+    const { parseAllow } = await import("./a2a.js");
+    return { a2aCard: m.a2aCard, a2aSend: m.a2aSend, parseAllowArg: parseAllow };
+  };
+
   const pressEnter = async (text: string) => {
     stdout.write(`${text}\n\nPress Enter to return.`);
     for (;;) {
@@ -469,6 +603,8 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
         return quit();
       case "/card":
         return showCard();
+      case "/a2a":
+        return a2aCommand(args);
       case "/mcp":
         return showMcp();
       case "/upgrade":

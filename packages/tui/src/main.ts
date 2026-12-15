@@ -7,6 +7,7 @@ import { agentFromEnv, profileDir } from "@1claw/whisper-sdk";
 import { MemoryTransport } from "@1claw/whisper-transport-memory";
 import { logosFromEnv } from "@1claw/whisper-transport-logos";
 import { runTui, type TuiOptions } from "./app.js";
+import { serveA2A } from "./a2a.js";
 import { applyUpdate, checkForUpdate } from "./upgrade.js";
 
 const env = process.env;
@@ -51,9 +52,16 @@ if (env.WHISPER_MCP !== "0") {
   closeMcp = () => h.close();
 }
 
+// The local A2A endpoint (Google's Agent2Agent protocol) for this identity. WHISPER_A2A=0 disables.
+const a2a = env.WHISPER_A2A === "0" ? undefined : await serveA2A(agent, profileDir(env), { port: env.WHISPER_A2A_PORT ? Number(env.WHISPER_A2A_PORT) : undefined }).catch((e) => {
+  process.stderr.write(`whisper: A2A endpoint not started: ${(e as Error).message}\n`);
+  return undefined;
+});
+
 const supervised = env.WHISPER_TUI_SUPERVISED === "1";
 const outcome = await runTui(agent, {
   mcp,
+  a2a,
   upgrade: env.WHISPER_UPGRADE_CHECK === "0" ? undefined : {
     dir: whisperDir,
     check: () => checkForUpdate(whisperDir),
@@ -63,6 +71,7 @@ const outcome = await runTui(agent, {
 });
 if (mcpFile) await unlink(mcpFile).catch(() => {});
 await closeMcp();
+await a2a?.close();
 await agent.stop();
 // 75 asks the supervisor (bin.js) to start the freshly built TUI.
 process.exit(outcome === "restart" && supervised ? 75 : 0);

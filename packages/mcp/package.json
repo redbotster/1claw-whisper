@@ -24,7 +24,8 @@
     "@1claw/whisper-transport-memory": "workspace:*",
     "@1claw/whisper-transport-logos": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "zod": "^4.6.7"
+    "zod": "^4.6.7",
+    "@1claw/whisper-a2a": "workspace:*"
   },
   "bin": {
     "whisper-mcp": "./dist/bin.js"

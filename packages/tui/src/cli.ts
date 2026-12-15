@@ -197,6 +197,7 @@ async function up() {
   const { TeamHost } = await import("./host.js");
   const { runTui } = await import("./app.js");
   const { upgradePath } = await import("./upgrade.js");
+  const { serveA2A } = await import("./a2a.js");
   say("connecting to Logos (status.prod fleet)…");
   const host = new TeamHost({ repoDir: root, slug, team, machine: machine!, joinCode: typeof flags.join === "string" ? flags.join : undefined, autoStart: !noStart });
   const early: string[] = [];
@@ -207,10 +208,20 @@ async function up() {
   host.off("log", onEarly);
   const whisperDir = resolve(here, "../../..");
   const supervised = process.env.WHISPER_TUI_SUPERVISED === "1";
+  // The person at this TUI calls A2A agents as the operator; the team's own A2A agents come from team.yml.
+  const a2a =
+    process.env.WHISPER_A2A === "0" || !host.operator
+      ? undefined
+      : await serveA2A(host.operator, host.profilePath("operator"), { exposeAllowed: false, port: process.env.WHISPER_A2A_PORT ? Number(process.env.WHISPER_A2A_PORT) : undefined }).catch((e) => {
+          say(`A2A endpoint not started: ${(e as Error).message}`);
+          return undefined;
+        });
   const outcome = await runTui(host.primary.agent, {
     host,
+    a2a,
     upgrade: process.env.WHISPER_UPGRADE_CHECK === "0" ? undefined : { ...(await upgradePath(whisperDir, resolve(here, ".."))), canRestart: supervised },
   });
+  await a2a?.close();
   await host.stop();
   for (const t of early.slice(-3)) say(t);
   process.exit(outcome === "restart" && supervised ? 75 : 0);
@@ -269,6 +280,11 @@ finish: npm test
 #     - human: { when: "paths: src/auth/**" }
 #   merge: { method: squash }
 #   github: { enforce: warn }
+
+# A2A agents (Google's Agent2Agent protocol) the team can call, each served from one machine over
+# Whisper. The agents use them with whisper_a2a_send; no ports are opened.
+# a2a:
+#   search: { machine: laptop, url: "http://localhost:41241", description: "Searches the docs" }
 `;
 
 async function init() {

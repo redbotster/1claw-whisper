@@ -61,7 +61,7 @@ export interface ExposeOptions {
   url: string;
   /** Added to every request to it, e.g. its Authorization header. Callers' own credentials are never forwarded. */
   headers?: Record<string, string>;
-  /** Who may call it: "verified" contacts (default), "any" contact that isn't blocked, or these aliases/ids. */
+  /** Who may call it: "verified" contacts (default), "any" contact that isn't blocked, or these contacts (by the alias you gave them, or agent id). */
   allow?: "verified" | "any" | string[];
   /** Concurrent requests per contact. Default 8. */
   maxConcurrent?: number;
@@ -228,6 +228,23 @@ interface Incoming {
   timer?: ReturnType<typeof setTimeout>;
 }
 
+export interface A2ACall {
+  /** in: a contact called the agent this bridge exposes. out: this agent called a contact's. */
+  direction: "in" | "out";
+  /** The other side's agent id. */
+  peer: string;
+  method: string;
+  path: string;
+  /** HTTP status, or 0 when there was no answer. */
+  status: number;
+  ms: number;
+  error?: string;
+}
+
+/** The started bridge of each agent: there must be only one, or both would answer every call. */
+const running = new WeakMap<WhisperAgent, A2ABridge>();
+export const runningBridge = (agent: WhisperAgent) => running.get(agent);
+
 export class A2ABridge {
   private readonly out = new Map<string, Outgoing>();
   private readonly inc = new Map<string, Incoming>();
@@ -236,7 +253,8 @@ export class A2ABridge {
   private readonly early = new Map<string, { at: number; chunks: Array<[number, Uint8Array]> }>();
   private off?: () => void;
   private readonly o: Required<Omit<A2ABridgeOptions, "expose" | "token">> & Pick<A2ABridgeOptions, "expose" | "token">;
-  private readonly target?: URL;
+  private target?: URL;
+  private readonly callListeners = new Set<(c: A2ACall) => void>();
 
   constructor(
     readonly agent: WhisperAgent,
@@ -252,13 +270,42 @@ export class A2ABridge {
       ...opts,
     };
     if (opts.token !== null && (!opts.token || opts.token.length < 16)) throw new Error("A2A bridge token must be at least 16 characters (or null for no auth)");
-    if (opts.expose) {
-      this.target = new URL(opts.expose.url);
-      if (!/^https?:$/.test(this.target.protocol)) throw new Error(`expose: ${opts.expose.url} is not an http(s) URL`);
+    this.setExpose(opts.expose);
+  }
+
+  /** Starts, changes or (with undefined) stops serving an A2A agent to contacts. */
+  setExpose(e: ExposeOptions | undefined) {
+    if (e) {
+      const u = new URL(e.url);
+      if (!/^https?:$/.test(u.protocol)) throw new Error(`expose: ${e.url} is not an http(s) URL`);
+      this.target = u;
+    } else this.target = undefined;
+    this.o.expose = e;
+  }
+
+  get exposed(): ExposeOptions | undefined {
+    return this.o.expose;
+  }
+
+  /** Called for every call served to or made by this agent, when it finishes. */
+  onCall(fn: (c: A2ACall) => void): () => void {
+    this.callListeners.add(fn);
+    return () => this.callListeners.delete(fn);
+  }
+  private emitCall(c: A2ACall) {
+    for (const f of this.callListeners) {
+      try {
+        f(c);
+      } catch {
+        // a listener's failure must not break the bridge
+      }
     }
   }
 
   start() {
+    const other = running.get(this.agent);
+    if (other && other !== this) throw new Error("this agent already has an A2A bridge running (use bridgeFor)");
+    running.set(this.agent, this);
     this.off ??= this.agent.on("message", (s: StoredMessage) => {
       if (!s.message.type.startsWith("a2a.http.") || !s.conversation.startsWith("dm:")) return;
       void this.agent.markRead([s.message.id]).catch(() => undefined);
@@ -268,6 +315,7 @@ export class A2ABridge {
   }
 
   stop() {
+    if (running.get(this.agent) === this) running.delete(this.agent);
     this.off?.();
     this.off = undefined;
     for (const i of this.inc.values()) i.abort.abort();
@@ -317,7 +365,8 @@ export class A2ABridge {
     const allow = this.o.expose?.allow ?? "verified";
     if (allow === "any") return c;
     if (allow === "verified") return c.trust === "verified" ? c : undefined;
-    return allow.some((a) => a === c.card.id || a === c.alias || a === c.card.name) ? c : undefined;
+    // Only names we chose (aliases) or ids: a card's own name is whatever its owner typed.
+    return allow.some((a) => a === c.card.id || (!!c.alias && a === c.alias)) ? c : undefined;
   }
 
   // ---------------------------------------------------------------- exposing side
@@ -366,10 +415,14 @@ export class A2ABridge {
       const body = parts.length ? Buffer.concat(parts) : undefined;
       const headers = { ...pick(req.headers ?? {}, REQUEST_HEADERS), ...(this.o.expose.headers ?? {}) };
       this.o.log(`a2a: ${contact.alias ?? contact.card.name} → ${method} ${target.pathname}`);
+      const t0 = Date.now();
       const res = await this.o.fetch(target, { method, headers, body: method === "GET" ? undefined : body, signal: inc.abort.signal });
       await this.respond(from, req.rid, res, CARD_PATHS.has(target.pathname));
+      this.emitCall({ direction: "in", peer: from, method, path: target.pathname, status: res.status, ms: Date.now() - t0 });
     } catch (e) {
-      await fail(inc.abort.signal.aborted ? 504 : 502, `the A2A agent didn't answer: ${(e as Error).message}`);
+      const status = inc.abort.signal.aborted ? 504 : 502;
+      this.emitCall({ direction: "in", peer: from, method, path: String(req.path), status, ms: 0, error: (e as Error).message });
+      await fail(status, `the A2A agent didn't answer: ${(e as Error).message}`);
     } finally {
       done();
     }
@@ -413,12 +466,31 @@ export class A2ABridge {
 
   // ---------------------------------------------------------------- calling side
   /** Sends one HTTP request to a contact's exposed agent and returns its response, streamed. */
-  async request(contactRef: string, init: { method: string; path: string; headers?: Record<string, string>; body?: Uint8Array; signal?: AbortSignal }): Promise<Response> {
+  async request(contactRef: string, init: { method: string; path: string; headers?: Record<string, string>; body?: Uint8Array; signal?: AbortSignal; acceptTimeoutMs?: number }): Promise<Response> {
+    const t0 = Date.now();
+    let peer = contactRef;
+    try {
+      const res = await this.requestInner(contactRef, init, (id) => (peer = id));
+      this.emitCall({ direction: "out", peer, method: init.method, path: init.path, status: res.status, ms: Date.now() - t0 });
+      return res;
+    } catch (e) {
+      this.emitCall({ direction: "out", peer, method: init.method, path: init.path, status: 0, ms: Date.now() - t0, error: (e as Error).message });
+      throw e;
+    }
+  }
+
+  private async requestInner(
+    contactRef: string,
+    init: { method: string; path: string; headers?: Record<string, string>; body?: Uint8Array; signal?: AbortSignal; acceptTimeoutMs?: number },
+    seen: (id: string) => void,
+  ): Promise<Response> {
     const contact = await this.agent.resolveContact(contactRef);
     if (contact.trust === "blocked") throw new BridgeError(403, "that contact is blocked");
     if (init.body && init.body.length > this.o.maxBodyBytes) throw new BridgeError(413, `request larger than ${this.o.maxBodyBytes} bytes`);
     const rid = toHex(randomBytes(12));
     const to = contact.card.id;
+    seen(to);
+    const acceptMs = init.acceptTimeoutMs ?? this.o.acceptTimeoutMs;
     const asm = new Assembler(this.o.maxBodyBytes * 8);
     let accept!: () => void;
     let onHead!: (r: ResponseBody) => void;
@@ -431,10 +503,22 @@ export class A2ABridge {
       cleanup();
       void this.send(to, A2A.Cancel, { rid });
     };
-    init.signal?.addEventListener("abort", cancel, { once: true });
+    // The caller gave up: stop waiting, end a stream that's being read, and tell the other side.
+    const abortError = () => (init.signal?.reason instanceof Error ? init.signal.reason : new DOMException("The operation was aborted.", "AbortError"));
+    let endStream: ((e: Error) => void) | undefined;
+    let rejectAbort!: (e: Error) => void;
+    const aborted = new Promise<never>((_, rej) => (rejectAbort = rej));
+    aborted.catch(() => undefined);
+    const onAbort = () => {
+      cancel();
+      rejectAbort(abortError());
+      endStream?.(abortError());
+    };
+    if (init.signal?.aborted) throw abortError();
+    init.signal?.addEventListener("abort", onAbort, { once: true });
     const timeout = <T>(p: Promise<T>, ms: number, why: BridgeError) => {
       let t: ReturnType<typeof setTimeout>;
-      return Promise.race([p, new Promise<never>((_, rej) => (t = setTimeout(() => rej(why), ms)))]).finally(() => clearTimeout(t));
+      return Promise.race([p, aborted, new Promise<never>((_, rej) => (t = setTimeout(() => rej(why), ms)))]).finally(() => clearTimeout(t));
     };
 
     try {
@@ -442,10 +526,10 @@ export class A2ABridge {
       const parts = body.length > CHUNK_BYTES ? Math.ceil(body.length / CHUNK_BYTES) : 0;
       const req: RequestBody = { rid, method: init.method, path: init.path, headers: pick(init.headers ?? {}, REQUEST_HEADERS), ...(parts ? { parts } : body.length ? { body: b64(body) } : {}) };
       // The request expires if it isn't confirmed in time, so an agent that comes online later doesn't run a stale call.
-      await this.send(to, A2A.Request, req, this.o.acceptTimeoutMs);
+      await this.send(to, A2A.Request, req, acceptMs);
       for (let i = 0; i < parts; i++) await this.send(to, A2A.Chunk, { rid, dir: "req", seq: i, data: b64(body.subarray(i * CHUNK_BYTES, (i + 1) * CHUNK_BYTES)) } satisfies ChunkBody, this.o.acceptTimeoutMs * 4);
       const name = contact.alias ?? contact.card.name;
-      await timeout(accepted, this.o.acceptTimeoutMs, new BridgeError(504, `${name} didn't answer over Whisper within ${this.o.acceptTimeoutMs / 1000} s: it is offline, or isn't running whisper-a2a --expose`));
+      await timeout(accepted, acceptMs, new BridgeError(504, `${name} didn't answer over Whisper within ${acceptMs / 1000} s: it is offline, or doesn't expose an A2A agent`));
       const h = await timeout(head, this.o.responseTimeoutMs, new BridgeError(504, `${name}'s A2A agent didn't respond within ${this.o.responseTimeoutMs / 1000} s`));
       const status = Number(h.status) >= 200 && Number(h.status) <= 599 ? Number(h.status) : 502;
       const headers = pick(h.headers ?? {}, RESPONSE_HEADERS);
@@ -456,6 +540,14 @@ export class A2ABridge {
       let idle: ReturnType<typeof setTimeout> | undefined;
       const stream = new ReadableStream<Uint8Array>({
         start: (ctl) => {
+          endStream = (e) => {
+            clearTimeout(idle);
+            try {
+              ctl.error(e);
+            } catch {
+              // already closed
+            }
+          };
           const arm = () => {
             clearTimeout(idle);
             idle = setTimeout(() => {
@@ -496,9 +588,11 @@ export class A2ABridge {
    *   /agents/<contact>/...       that contact's exposed agent (card at .well-known/agent-card.json)
    *   /me, /pair/invite, /pair/join
    */
-  app(): Hono {
+  app(o: { token?: string | null } = {}): Hono {
     const app = new Hono();
-    const expected = this.o.token ? utf8(`Bearer ${this.o.token}`) : undefined;
+    const token = o.token !== undefined ? o.token : this.o.token;
+    if (token !== null && (!token || token.length < 16)) throw new Error("A2A proxy token must be at least 16 characters (or null for no auth)");
+    const expected = token ? utf8(`Bearer ${token}`) : undefined;
     app.get("/health", (c) => c.json({ ok: true }));
     app.use("*", async (c, next) => {
       if (!expected) return next();
