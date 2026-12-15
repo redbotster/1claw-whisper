@@ -47,6 +47,9 @@ const USAGE = `whisper: encrypted agent-to-agent coordination
       Options: --no-start (don't start the coding agents), --dir PATH (where to clone),
                --check (preflight only)
   whisper init [owner/name]     write a starter .whisper/team.yml in this repo
+  whisper policy [show|check|apply] [--repo owner/name]
+      show: the guardrails in team.yml, check: whether GitHub enforces them,
+      apply: create or update the repo's "whisper" ruleset (needs admin)
   whisper tui                   the TUI for one identity (WHISPER_PROFILE=...)
   whisper check                 diagnose this machine (Node, Waku, profile)
 `;
@@ -74,8 +77,8 @@ async function have(bin: string, args = ["--version"]) {
   return run(bin, args, { timeout: 15_000 }).then((r) => r.stdout.trim() || true, () => false);
 }
 
-async function up() {
-  const home = process.env.WHISPER_HOME ?? join(homedir(), ".whisper");
+/** The repo (this one, or --repo cloned) and its team file. */
+async function repoAndTeam(): Promise<{ root: string; slug: string; team: TeamSpec }> {
   // 1. The repo: this one, or clone --repo.
   const cwd = process.env.INIT_CWD ?? process.cwd(); // pnpm runs scripts from the Whisper checkout
   let repo = await repoHere(cwd);
@@ -110,6 +113,34 @@ async function up() {
   }
   team = team!;
   if (team.project && team.project.toLowerCase() !== slug.toLowerCase()) die(`team.yml is for ${team.project}, but this repo is ${slug}`);
+  return { root, slug, team };
+}
+
+/** Checks GitHub against the policy; applies it when the policy says so (lead's machine) or when asked. */
+async function githubGuardrails(slug: string, team: TeamSpec, o: { apply: boolean; quiet?: boolean }): Promise<{ ok: boolean }> {
+  const { checkGithub, applyGithub } = await import("./github.js");
+  const chk = await checkGithub(slug, team);
+  for (const n of chk.notes) if (!o.quiet) say(`  ${c("2", "·")} ${n}`);
+  if (!chk.gaps.length) {
+    say(`  ${c("32", "✓")} GitHub enforces the policy on ${team.policy!.branches.protected.join(", ")} (ruleset "whisper")`);
+    return { ok: true };
+  }
+  if (o.apply) {
+    if (!chk.admin) say(`  ${c("31", "✗")} GitHub is missing protections, and only a repo admin can add them`);
+    else {
+      const r = await applyGithub(slug, team, chk);
+      say(`  ${r.ok ? c("32", "✓") : c("31", "✗")} ${r.message}`);
+      if (r.ok) return { ok: true };
+    }
+  }
+  say(`  ${c("33", "!")} GitHub doesn't enforce the policy yet:\n${chk.gaps.map((g) => `      - ${g}`).join("\n")}`);
+  if (!o.apply) say(`      ${c("33", "fix:")} whisper policy apply${chk.admin ? "" : `  (needs a repo admin of ${slug})`}`);
+  return { ok: false };
+}
+
+async function up() {
+  const home = process.env.WHISPER_HOME ?? join(homedir(), ".whisper");
+  const { root, slug, team } = await repoAndTeam();
 
   // 3. Which machine this is.
   const { rememberedMachine, rememberMachine } = await import("./host.js");
@@ -143,6 +174,18 @@ async function up() {
     check(push, `${ghUser} can push to ${slug}`, `ask the owner to add ${ghUser} as a collaborator, then accept the invite: gh api user/repository_invitations`);
     const expected = local.map((n) => team.agents[n]!.github).filter((g): g is string => !!g && g.toLowerCase() !== ghUser.toLowerCase());
     if (expected.length) say(`  ${c("33", "!")} team.yml says ${[...new Set(expected)].join(", ")} for agents here, but gh is signed in as ${ghUser}. Reviews between them may be refused by GitHub.`);
+  }
+  if (team.policy) {
+    const { policyHash, describePolicy } = await import("@1claw/whisper-sdk");
+    say(`  ${c("36", "◆")} guardrails ${policyHash(team.policy)}: ${describePolicy(team.policy).length} rules (whisper policy show)`);
+    const p = team.policy;
+    if (p.commits.sign === "ssh") check(existsSync("/usr/bin/ssh-keygen") || !!(await have("which", ["ssh-keygen"])), "ssh-keygen for commit signing", "install OpenSSH");
+    if (p.commits.sign === "gpg") check(!!(await have("gpg")), "gpg for commit signing", "install GnuPG and set user.signingkey");
+    if (ghUser && p.github.enforce !== "off") {
+      const isLeadMachine = local.includes(team.lead);
+      const r = await githubGuardrails(slug, team, { apply: p.github.enforce === "apply" && isLeadMachine });
+      if (!r.ok && p.github.enforce === "require") check(false, "GitHub enforces the policy (github.enforce: require)", "whisper policy apply (repo admin), or set github.enforce: warn");
+    }
   }
   if (bad) die(`${bad} problem${bad > 1 ? "s" : ""} above`, "fix them and run whisper up again (or --no-start to just pair and watch)");
   if (flags.check) {
@@ -213,6 +256,19 @@ tasks:
 
 # When everything is merged, the lead runs this on main and posts the result.
 finish: npm test
+
+# Guardrails, enforced on GitHub, in each agent's tools and git hooks, and on the board.
+# Uncomment what you want (whisper policy show explains the result).
+# policy:
+#   branches: { protected: [main], name: "agent/{agent}/{task}" }
+#   commits: { sign: ssh, signingKey: per-agent, convention: conventional, scanSecrets: true }
+#   paths: { readonly: [".github/workflows/**"] }
+#   stages:
+#     - review: { approvals: 1, from: other-account }
+#     - qa: { by: qa, run: npm test }
+#     - human: { when: "paths: src/auth/**" }
+#   merge: { method: squash }
+#   github: { enforce: warn }
 `;
 
 async function init() {
@@ -227,6 +283,29 @@ async function init() {
   await writeFile(f, TEMPLATE(slug!, me));
   parseTeam(TEMPLATE(slug!, me), f); // the template must always be valid
   say(`${c("32", "✓")} wrote ${f}\n  Edit machines, GitHub accounts, roles and tasks; commit and push; then run  whisper up  on each machine.`);
+}
+
+async function policy() {
+  const sub = rest[0] ?? "show";
+  const { slug, team } = await repoAndTeam();
+  const { describePolicy, policyHash } = await import("@1claw/whisper-sdk");
+  if (!team.policy) die(`.whisper/team.yml in ${slug} has no policy: section`, "add one (see the README: Guardrails), commit and push");
+  const p = team.policy!;
+  if (sub === "show") {
+    say(c("1", `guardrails for ${slug} (policy ${policyHash(p)})`));
+    for (const l of describePolicy(p)) say(`  - ${l.replace(/`/g, "")}`);
+    say(`  - GitHub: ${p.github.enforce === "off" ? "not checked" : p.github.enforce === "apply" ? "the lead's machine creates the ruleset if it's missing" : p.github.enforce === "require" ? "whisper up refuses to start if the ruleset is missing" : "whisper up warns if the ruleset is missing"}`);
+    say(`  - On each machine: agents run with a guard hook and deny rules, their worktrees have the hooks${p.commits.sign !== "off" ? " and signing" : ""}; .whisper/ is read-only to them.`);
+    return;
+  }
+  if (sub === "check" || sub === "apply") {
+    say(c("1", `GitHub guardrails for ${slug}`));
+    const r = await githubGuardrails(slug, team, { apply: sub === "apply" });
+    if (sub === "check" && !r.ok) process.exit(1);
+    if (sub === "apply" && !r.ok) process.exit(1);
+    return;
+  }
+  die(`unknown: whisper policy ${sub}`, "whisper policy show | check | apply");
 }
 
 function passthrough(file: string) {
@@ -247,6 +326,9 @@ switch (cmd) {
     break;
   case "init":
     await init();
+    break;
+  case "policy":
+    await policy();
     break;
   case "tui":
     passthrough("bin.js");

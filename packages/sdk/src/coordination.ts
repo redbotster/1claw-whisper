@@ -1,5 +1,6 @@
 import { randomBytes, toB64u, WhisperError } from "@1claw/whisper-core";
 import type { GroupInfo, StoredMessage, WhisperAgent } from "./agent.js";
+import { branchFor, globMatch, type StageSpec, type TeamPolicy } from "./policy.js";
 import { MessageTypes, type TaskArtifact, type TaskRequestBody, type TaskResultBody, type TaskStatus, type TaskUpdateBody } from "./protocol.js";
 
 /**
@@ -22,6 +23,8 @@ export const CoordinationTypes = {
   ReviewRequested: "review.requested",
   ReviewResult: "review.result",
   PrMerged: "pr.merged",
+  /** A policy stage (checks, qa, human) passed or failed for a PR. */
+  StageResult: "stage.result",
 } as const;
 
 /** What a team member may do beyond the basics (claim their own paths, work their tasks, comment). */
@@ -39,6 +42,8 @@ export interface TeamMember {
   owns?: string[];
   /** Default when a team is set: ["review"]. The lead may do everything. */
   can?: Permission[];
+  /** A person at a machine's TUI, not an agent: may only pass human stages. */
+  operator?: boolean;
 }
 
 export interface ProjectInfoBody {
@@ -51,6 +56,8 @@ export interface ProjectInfoBody {
   team?: Record<string, TeamMember>;
   /** Agent id of the lead (default: whoever opened the project). */
   lead?: string;
+  /** Guardrails every member folds the board with (from team.yml's policy:). */
+  policy?: TeamPolicy;
 }
 
 export interface TaskAssignBody {
@@ -67,6 +74,19 @@ export interface PrOpenedBody {
   branch?: string;
   /** Agent id asked to review. Picked from the team when left out. */
   reviewer?: string;
+  /** Changed files (gh pr diff --name-only), for path-based stages and size limits. */
+  files?: string[];
+  additions?: number;
+  deletions?: number;
+}
+
+export type StageName = "checks" | "qa" | "human";
+
+export interface StageResultBody {
+  number: number;
+  stage: StageName;
+  ok: boolean;
+  summary?: string;
 }
 
 export interface ReviewRequestedBody {
@@ -136,6 +156,22 @@ export interface BoardPr {
   mergedBy?: string;
   mergedAt?: number;
   sha?: string;
+  files?: string[];
+  additions?: number;
+  deletions?: number;
+  /** When the PR was last (re)announced: reviews and stages older than this are stale. */
+  pushedAt: number;
+  stages: Array<{ stage: StageName; by: string; at: number; ok: boolean; summary?: string }>;
+}
+
+/** One gate a PR must pass before it merges, in policy order. */
+export interface PrGate {
+  gate: "review" | StageName | "size" | "dependency";
+  ok: boolean;
+  /** What is missing, e.g. "QA sign-off by qa". */
+  detail: string;
+  /** Agent id (or "human") whose action is needed. */
+  who?: string;
 }
 
 /** A board message that was ignored because its sender wasn't allowed to do that. */
@@ -168,6 +204,8 @@ export interface Board {
   /** Agent id of the lead. */
   lead?: string;
   rejected: BoardRejection[];
+  /** PRs merged before their policy gates passed (merges happen on GitHub; the board records the breach). */
+  violations: BoardRejection[];
   activity: Array<{ at: number; by: string; type: string; summary: string }>;
 }
 
@@ -177,7 +215,7 @@ export function can(board: Pick<Board, "project" | "lead">, agentId: string, per
   if (!team) return true;
   if (agentId === board.lead) return true;
   const m = team[agentId];
-  if (!m) return false;
+  if (!m || m.operator) return false;
   return (m.can ?? ["review"]).includes(perm);
 }
 
@@ -205,21 +243,72 @@ export function pickReviewer(board: Board, authorId: string): string | undefined
   const author = team[authorId];
   const load = (id: string) => board.prs.filter((p) => p.reviewer === id && p.state !== "merged").length;
   const candidates = Object.entries(team)
-    .filter(([id, m]) => id !== authorId && can(board, id, "review"))
+    .filter(([id, m]) => id !== authorId && !m.operator && can(board, id, "review"))
     .filter(([, m]) => !author?.github || !m.github || m.github.toLowerCase() !== author.github.toLowerCase());
   const rank = ([id, m]: [string, TeamMember]) => (/\b(qa|review|test)/i.test(`${m.name} ${m.role ?? ""}`) ? 0 : id === board.lead ? 1 : 2);
   candidates.sort((a, b) => rank(a) - rank(b) || load(a[0]) - load(b[0]) || a[1].name.localeCompare(b[1].name));
   return candidates[0]?.[0];
 }
 
+/** Latest stage result for `stage` on `pr` that isn't stale, from someone allowed to give it. */
+function stageOf(pr: BoardPr, stage: StageName, ok: (by: string) => boolean) {
+  return [...pr.stages].reverse().find((x) => x.stage === stage && x.at >= pr.pushedAt && ok(x.by));
+}
+
+/**
+ * What a PR still needs before it may merge, from the project's policy (default: one approval) plus task
+ * dependencies. Every gate is listed; `ok` false ones are what it waits for.
+ */
+export function prGates(board: Pick<Board, "project" | "lead" | "tasks" | "prs">, pr: BoardPr): PrGate[] {
+  const policy = board.project?.policy;
+  const team = board.project?.team ?? {};
+  const name = (id: string) => team[id]?.name ?? id.slice(0, 10);
+  const stages: StageSpec[] = policy?.stages ?? [{ kind: "review", approvals: 1, from: "any" }];
+  const gates: PrGate[] = [];
+  for (const st of stages) {
+    if (st.kind === "review") {
+      const author = team[pr.author];
+      // Each reviewer's latest verdict since the last push counts.
+      const latest = new Map<string, ReviewVerdict>();
+      for (const r of pr.reviews) if (r.at >= pr.pushedAt && r.verdict !== "commented") latest.set(r.by, r.verdict);
+      const blocked = [...latest].filter(([, v]) => v === "changes_requested").map(([by]) => name(by));
+      const approvers = [...latest].filter(([by, v]) => v === "approved" && (st.from === "any" || !author?.github || !team[by]?.github || team[by]!.github!.toLowerCase() !== author.github.toLowerCase()));
+      const need = Math.max(st.approvals, policy ? 0 : 1);
+      if (blocked.length) gates.push({ gate: "review", ok: false, detail: `changes requested by ${blocked.join(", ")}`, who: pr.author });
+      else gates.push({ gate: "review", ok: approvers.length >= need, detail: approvers.length >= need ? `approved by ${approvers.map(([by]) => name(by)).join(", ") || "nobody needed"}` : `${need - approvers.length} more approval${need - approvers.length === 1 ? "" : "s"}${st.from === "other-account" ? " (another GitHub account)" : ""}`, who: pr.reviewer });
+    } else if (st.kind === "checks") {
+      const r = stageOf(pr, "checks", () => true);
+      gates.push({ gate: "checks", ok: !!r?.ok, detail: r ? (r.ok ? `checks green (${st.contexts.join(", ")})` : `checks failing: ${r.summary ?? st.contexts.join(", ")}`) : `checks ${st.contexts.join(", ")} not reported green yet (\`gh pr checks ${pr.number}\`, then whisper_stage)`, who: board.lead });
+    } else if (st.kind === "qa") {
+      const qaId = Object.keys(team).find((id) => team[id]!.name === st.by);
+      const r = stageOf(pr, "qa", (by) => by === qaId);
+      gates.push({ gate: "qa", ok: !!r?.ok, detail: r ? (r.ok ? `QA passed (${st.by})` : `QA failed: ${r.summary ?? ""}`) : `QA sign-off by ${st.by}`, who: r && !r.ok ? pr.author : qaId });
+    } else if (st.kind === "human") {
+      const touches = !st.paths?.length || !pr.files || pr.files.some((f) => st.paths!.some((g) => globMatch(g, f)));
+      if (!touches) continue;
+      const r = stageOf(pr, "human", (by) => !!team[by]?.operator && (!st.machines?.length || st.machines.includes(team[by]!.machine ?? "")));
+      gates.push({ gate: "human", ok: !!r?.ok, detail: r ? (r.ok ? `approved by a human (${name(r.by)})` : `rejected by a human: ${r.summary ?? ""}`) : `a human's approval (\`/approve ${pr.number}\` in a TUI${st.machines?.length ? ` on ${st.machines.join(" or ")}` : ""})${st.paths?.length && !pr.files ? "; changed files unknown, so it is required" : ""}`, who: r && !r.ok ? pr.author : "human" });
+    }
+  }
+  const lim = policy?.limits;
+  if (lim?.maxFilesPerPR !== undefined && pr.files && pr.files.length > lim.maxFilesPerPR) gates.push({ gate: "size", ok: false, detail: `${pr.files.length} files changed (max ${lim.maxFilesPerPR}): split it`, who: pr.author });
+  const lines = (pr.additions ?? 0) + (pr.deletions ?? 0);
+  if (lim?.maxLinesPerPR !== undefined && lines > lim.maxLinesPerPR) gates.push({ gate: "size", ok: false, detail: `${lines} lines changed (max ${lim.maxLinesPerPR}): split it`, who: pr.author });
+  const byTask = new Map(board.tasks.map((t) => [t.taskId, t]));
+  for (const d of (pr.taskId && byTask.get(pr.taskId)?.dependsOn) || []) {
+    const dp = board.prs.find((p) => p.taskId === d);
+    if (!dp) gates.push({ gate: "dependency", ok: false, detail: `${d} has no PR yet` });
+    else if (dp.state !== "merged") gates.push({ gate: "dependency", ok: false, detail: `#${dp.number} to merge first` });
+  }
+  return gates;
+}
+
 /**
  * Open PRs in the order they should merge: dependencies first (from their tasks' dependsOn). `ready`
- * means approved with every dependency's PR merged; `waitingFor` says what else must happen.
+ * means every policy gate passed and every dependency's PR merged; `waitingFor` says what else must happen.
  */
-export function mergeQueue(board: Board): Array<{ pr: BoardPr; ready: boolean; waitingFor: string[] }> {
+export function mergeQueue(board: Board): Array<{ pr: BoardPr; ready: boolean; waitingFor: string[]; gates: PrGate[] }> {
   const byTask = new Map(board.tasks.map((t) => [t.taskId, t]));
-  const prOfTask = new Map<string, BoardPr>();
-  for (const p of board.prs) if (p.taskId) prOfTask.set(p.taskId, p);
   const depth = (taskId: string | undefined, seen = new Set<string>()): number => {
     if (!taskId) return 1;
     if (seen.has(taskId)) return 0;
@@ -230,14 +319,9 @@ export function mergeQueue(board: Board): Array<{ pr: BoardPr; ready: boolean; w
     .filter((p) => p.state !== "merged")
     .sort((a, b) => depth(a.taskId) - depth(b.taskId) || a.number - b.number)
     .map((pr) => {
-      const waitingFor: string[] = [];
-      if (pr.state !== "approved") waitingFor.push(pr.state === "changes_requested" ? "changes requested" : "approval");
-      for (const d of (pr.taskId && byTask.get(pr.taskId)?.dependsOn) || []) {
-        const dp = prOfTask.get(d);
-        if (!dp) waitingFor.push(`${d} has no PR yet`);
-        else if (dp.state !== "merged") waitingFor.push(`#${dp.number} to merge first`);
-      }
-      return { pr, ready: waitingFor.length === 0, waitingFor };
+      const gates = prGates(board, pr);
+      const waitingFor = gates.filter((g) => !g.ok).map((g) => g.detail);
+      return { pr, ready: waitingFor.length === 0, waitingFor, gates };
     });
 }
 
@@ -260,7 +344,7 @@ const order = (a: { at: number; messageId: string }, b: { at: number; messageId:
 
 /** Folds group history into a board. Pure: same messages in, same board out. */
 export function foldBoard(group: GroupInfo, history: StoredMessage[], now = Date.now()): Board {
-  const board: Board = { groupId: group.id, name: group.name, members: group.members, tasks: [], claims: [], superseded: [], prs: [], rejected: [], activity: [] };
+  const board: Board = { groupId: group.id, name: group.name, members: group.members, tasks: [], claims: [], superseded: [], prs: [], rejected: [], violations: [], activity: [] };
   const prs = new Map<number, BoardPr>();
   let owner: string | undefined;
   const reject = (s: StoredMessage, reason: string) => board.rejected.push({ by: s.message.from, at: s.message.ts, type: s.message.type, reason });
@@ -345,10 +429,19 @@ export function foldBoard(group: GroupInfo, history: StoredMessage[], now = Date
         const b = body as unknown as PrOpenedBody;
         if (!Number.isInteger(b.number)) break;
         const prev = prs.get(b.number);
+        if (prev && prev.author !== m.from && m.from !== board.lead) {
+          reject(s, `only its author or the lead can re-announce #${b.number}`);
+          break;
+        }
+        const files = Array.isArray(b.files) ? b.files.filter((f) => typeof f === "string").slice(0, 5000) : prev?.files;
+        const num = (v: unknown, d?: number) => (Number.isInteger(v) && (v as number) >= 0 ? (v as number) : d);
         prs.set(b.number, {
-          ...(prev ?? { reviews: [], openedAt: m.ts, state: "open" as const }),
+          ...(prev ?? { reviews: [], stages: [], openedAt: m.ts, state: "open" as const }),
           number: b.number, url: b.url ?? prev?.url, title: b.title ?? prev?.title, taskId: b.taskId ?? prev?.taskId,
           branch: b.branch ?? prev?.branch, author: prev?.author ?? m.from, reviewer: b.reviewer ?? prev?.reviewer, updatedAt: m.ts,
+          files, additions: num(b.additions, prev?.additions), deletions: num(b.deletions, prev?.deletions),
+          // A re-announcement means new commits: earlier reviews and stages no longer count.
+          pushedAt: m.ts,
           ...(prev && prev.state !== "merged" ? { state: "open" as const } : {}),
         });
         act(s, `PR #${b.number} opened${b.taskId ? ` for ${b.taskId}` : ""}${b.title ? `: ${b.title}` : ""}`);
@@ -389,8 +482,42 @@ export function foldBoard(group: GroupInfo, history: StoredMessage[], now = Date
           reject(s, `not allowed to merge #${b.number}`);
           break;
         }
+        if (pr.state !== "merged") {
+          const open = prGates({ project: board.project, lead: board.lead, tasks: [...tasks.values()], prs: [...prs.values()] }, pr).filter((g) => !g.ok);
+          if (open.length) board.violations.push({ by: m.from, at: m.ts, type: m.type, reason: `#${b.number} merged before: ${open.map((g) => g.detail).join("; ")}` });
+        }
         Object.assign(pr, { state: "merged", mergedBy: m.from, mergedAt: m.ts, sha: b.sha, updatedAt: m.ts });
         act(s, `#${b.number} merged${b.sha ? ` (${b.sha.slice(0, 7)})` : ""}`);
+        break;
+      }
+      case CoordinationTypes.StageResult: {
+        const b = body as unknown as StageResultBody;
+        const pr = prs.get(b.number);
+        if (!pr || !["checks", "qa", "human"].includes(b.stage) || typeof b.ok !== "boolean") break;
+        const team = board.project?.team ?? {};
+        const who = team[m.from];
+        if (b.stage === "human" && !who?.operator) {
+          reject(s, `only a human at a TUI can pass the human stage of #${b.number}`);
+          break;
+        }
+        if (b.stage === "qa") {
+          const qa = board.project?.policy?.stages.find((x) => x.kind === "qa") as { by: string } | undefined;
+          if (qa ? who?.name !== qa.by : !can(board, m.from, "review")) {
+            reject(s, `only ${qa?.by ?? "a reviewer"} can sign off QA on #${b.number}`);
+            break;
+          }
+        }
+        if (b.stage === "checks" && board.project?.team && !who) {
+          reject(s, `not on the team: can't report checks for #${b.number}`);
+          break;
+        }
+        if (b.stage !== "human" && who?.operator) {
+          reject(s, `operators only approve the human stage`);
+          break;
+        }
+        pr.stages.push({ stage: b.stage, by: m.from, at: m.ts, ok: b.ok, summary: typeof b.summary === "string" ? b.summary.slice(0, 500) : undefined });
+        pr.updatedAt = m.ts;
+        act(s, `#${b.number} ${b.stage} ${b.ok ? "passed" : "failed"}${b.summary ? `: ${b.summary}` : ""}`);
         break;
       }
       case CoordinationTypes.Claim: {
@@ -444,13 +571,14 @@ export type WaitEventKind =
   | "task_unblocked"
   | "review_requested"
   | "review_result"
+  | "stage_needed"
   | "pr_merged"
   | "mention"
   | "claim_conflict"
   | "dm"
   | "message";
 export const WAIT_EVENT_KINDS: readonly WaitEventKind[] = [
-  "task_assigned", "task_unblocked", "review_requested", "review_result", "pr_merged", "mention", "claim_conflict", "dm", "message",
+  "task_assigned", "task_unblocked", "review_requested", "review_result", "stage_needed", "pr_merged", "mention", "claim_conflict", "dm", "message",
 ];
 /** What waitFor watches when no kinds are given: everything that usually needs action. */
 export const DEFAULT_WAIT_KINDS: readonly WaitEventKind[] = WAIT_EVENT_KINDS.filter((k) => k !== "message");
@@ -505,7 +633,7 @@ export class Coordinator {
   }
 
   /** Creates a project group for a repo and invites collaborators. Pass a team to enforce roles. */
-  async openProject(o: { repo: string; members: string[]; description?: string; defaultBranch?: string; conventions?: string; team?: TeamByName }): Promise<Board> {
+  async openProject(o: { repo: string; members: string[]; description?: string; defaultBranch?: string; conventions?: string; team?: TeamByName; policy?: TeamPolicy }): Promise<Board> {
     if (!/^[\w.-]+\/[\w.-]+$/.test(o.repo)) throw new WhisperError("MALFORMED", 'repo must look like "owner/name"');
     const t = o.team ? await this.teamById(o.team) : undefined;
     const g = await this.agent.createGroup(o.repo, o.members);
@@ -513,6 +641,7 @@ export class Coordinator {
       repo: o.repo, description: o.description, defaultBranch: o.defaultBranch ?? "main",
       conventions: o.conventions ?? "One branch per task (task/<taskId>). Claim files before editing. Open a PR and post a task.result with its URL.",
       ...(t ? { team: t.team, lead: t.lead ?? this.agent.id } : {}),
+      ...(o.policy ? { policy: o.policy } : {}),
     });
     return this.board(g.id);
   }
@@ -539,8 +668,10 @@ export class Coordinator {
     for (const d of t.dependsOn ?? []) if (!board.tasks.some((x) => x.taskId === d)) throw new WhisperError("MALFORMED", `unknown task ${d} in dependsOn`);
     const taskId = newId("T");
     const assignee = t.assignee ? await this.resolve(t.assignee) : undefined;
-    await this.agent.sendGroup(g.id, MessageTypes.TaskRequest, { taskId, title: t.title, description: t.description, files: t.files, branch: t.branch ?? `task/${taskId}`, priority: t.priority, assignee, dependsOn: t.dependsOn?.length ? t.dependsOn : undefined } satisfies TaskRequestBody, { thread: taskId });
-    return { taskId, branch: t.branch ?? `task/${taskId}` };
+    const assigneeName = assignee ? board.project?.team?.[assignee]?.name : undefined;
+    const branch = t.branch ?? (assigneeName || !board.project?.policy?.branches.name ? branchFor(board.project?.policy, assigneeName ?? "agent", taskId) : undefined);
+    await this.agent.sendGroup(g.id, MessageTypes.TaskRequest, { taskId, title: t.title, description: t.description, files: t.files, branch, priority: t.priority, assignee, dependsOn: t.dependsOn?.length ? t.dependsOn : undefined } satisfies TaskRequestBody, { thread: taskId });
+    return { taskId, branch };
   }
 
   /** Gives a task to someone else (its creator or the lead). */
@@ -601,7 +732,7 @@ export class Coordinator {
   // ---------------------------------------------------------------- pull requests
 
   /** Announces a PR. Without a reviewer, one is picked from the team (different GitHub account). */
-  async prOpened(projectRef: string, pr: { number: number; url?: string; title?: string; taskId?: string; branch?: string; reviewer?: string }) {
+  async prOpened(projectRef: string, pr: { number: number; url?: string; title?: string; taskId?: string; branch?: string; reviewer?: string; files?: string[]; additions?: number; deletions?: number }) {
     const g = await this.group(projectRef);
     const board = await this.board(g.id);
     const reviewer = pr.reviewer ? await this.resolve(pr.reviewer) : pickReviewer(board, this.agent.id);
@@ -622,6 +753,31 @@ export class Coordinator {
     if (pr.author === this.agent.id && verdict !== "commented") throw new WhisperError("NOT_AN_ADMIN", "you can't approve or block your own PR");
     if (verdict !== "commented" && !can(board, this.agent.id, "review")) throw new WhisperError("NOT_AN_ADMIN", "your role can't review; comment instead");
     await this.agent.sendGroup<ReviewResultBody>(g.id, CoordinationTypes.ReviewResult, { number, verdict, summary }, pr.taskId ? { thread: pr.taskId } : {});
+  }
+
+  /** Reports a policy stage for a PR: checks (anyone on the team), qa (the named QA agent), human (operators). */
+  async stageResult(projectRef: string, number: number, stage: StageName, ok: boolean, summary?: string) {
+    const g = await this.group(projectRef);
+    const board = await this.board(g.id);
+    const pr = board.prs.find((p) => p.number === number);
+    if (!pr) throw new WhisperError("MALFORMED", `PR #${number} isn't on the board`);
+    const me = board.project?.team?.[this.agent.id];
+    if (stage === "human" && !me?.operator) throw new WhisperError("NOT_AN_ADMIN", "only a human at a TUI can pass the human stage");
+    if (stage !== "human" && me?.operator) throw new WhisperError("NOT_AN_ADMIN", "operators only approve the human stage");
+    if (stage === "qa") {
+      const qa = board.project?.policy?.stages.find((x) => x.kind === "qa") as { by: string } | undefined;
+      if (qa && me?.name !== qa.by) throw new WhisperError("NOT_AN_ADMIN", `only ${qa.by} signs off QA`);
+    }
+    await this.agent.sendGroup<StageResultBody>(g.id, CoordinationTypes.StageResult, { number, stage, ok, summary }, pr.taskId ? { thread: pr.taskId } : {});
+    return prGates(await this.board(g.id), (await this.board(g.id)).prs.find((p) => p.number === number)!);
+  }
+
+  /** Changes project settings (owner or lead): currently the policy. */
+  async setPolicy(projectRef: string, policy: TeamPolicy | undefined) {
+    const g = await this.group(projectRef);
+    const b = await this.board(g.id);
+    if (!b.project) throw new WhisperError("MALFORMED", "not a project");
+    await this.agent.sendGroup<ProjectInfoBody>(g.id, CoordinationTypes.ProjectInfo, { ...b.project, policy });
   }
 
   async prMerged(projectRef: string, number: number, sha?: string) {
@@ -688,9 +844,12 @@ export class Coordinator {
             hit("review_requested", `please review PR #${String(body.number)}${pr?.title ? ` (${pr.title})` : ""}${pr?.url ? ` ${pr.url}` : ""}`, { pr: Number(body.number), taskId: pr?.taskId });
           }
           break;
-        case CoordinationTypes.ReviewResult: {
+        case CoordinationTypes.ReviewResult:
+        case CoordinationTypes.StageResult: {
           const pr = board.prs.find((p) => p.number === body.number);
-          if (pr?.author === me) hit("review_result", `#${String(body.number)} ${String(body.verdict).replace("_", " ")}${body.summary ? `: ${String(body.summary)}` : ""}`, { pr: Number(body.number), taskId: pr.taskId });
+          if (!pr) break;
+          const what = m.type === CoordinationTypes.ReviewResult ? String(body.verdict).replace("_", " ") : `${String(body.stage)} ${body.ok ? "passed" : "failed"}`;
+          if (pr.author === me) hit("review_result", `#${String(body.number)} ${what}${body.summary ? `: ${String(body.summary)}` : ""}`, { pr: pr.number, taskId: pr.taskId });
           break;
         }
         case CoordinationTypes.PrMerged:
@@ -708,6 +867,12 @@ export class Coordinator {
           if (mentioned) hit("mention", text.slice(0, 200));
           break;
         }
+      }
+      // After a review or stage, the next gate may be this agent's (QA, or the lead reporting checks).
+      if ([CoordinationTypes.ReviewResult, CoordinationTypes.StageResult, CoordinationTypes.PrOpened].includes(m.type as never)) {
+        const pr = board.prs.find((p) => p.number === body.number);
+        const next = pr && pr.state !== "merged" ? prGates(board, pr).find((g) => !g.ok) : undefined;
+        if (next && next.who === me && pr!.author !== me && (next.gate === "qa" || next.gate === "checks")) hit("stage_needed", `#${pr!.number} needs ${next.gate === "qa" ? "your QA sign-off" : "its GitHub checks reported"}: ${next.detail}`, { pr: pr!.number, taskId: pr!.taskId });
       }
       if (!matched && kinds.has("message") && !m.type.startsWith("sys.")) push("message", m.type === MessageTypes.Text ? String(body.text ?? "").slice(0, 200) : m.type);
     }

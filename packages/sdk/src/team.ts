@@ -3,6 +3,7 @@ import { WhisperError } from "@1claw/whisper-core";
 import { parse } from "yaml";
 import { PERMISSIONS, type Permission, type TeamByName } from "./coordination.js";
 import type { TaskRequestBody } from "./protocol.js";
+import { branchFor, describePolicy, parsePolicy, type TeamPolicy } from "./policy.js";
 
 /**
  * A team file (`.whisper/team.yml`) declares who builds what: the agents, the machine each runs on, the
@@ -22,7 +23,12 @@ export interface TeamSpec {
   tasks: TeamTaskSpec[];
   /** Extra instructions for the end of the project. */
   finish?: string;
+  /** Guardrails (policy: in team.yml). Undefined when the file has none: then only the board's defaults apply. */
+  policy?: TeamPolicy;
 }
+
+/** The Whisper name of the person at a machine's TUI (who approves human stages). */
+export const operatorName = (machine: string) => `op-${machine.toLowerCase().replace(/[^a-z0-9-]/g, "-")}`.slice(0, 32);
 
 export interface TeamAgentSpec {
   machine: string;
@@ -110,6 +116,9 @@ export function parseTeam(text: string, file = "team.yml"): TeamSpec {
     state.set(id, 2);
   };
   for (const t of tasks) visit(t.id, []);
+  const machines = [...new Set(Object.values(agents).map((a) => a.machine))];
+  for (const m of machines) if (agents[operatorName(m)]) fail(`agent name "${operatorName(m)}" is reserved for the person at ${m}'s TUI`);
+  const policy = r.policy === undefined ? undefined : parsePolicy(r.policy, { agents: names, machines, file });
   if (r.project !== undefined && (typeof r.project !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(r.project))) fail('project must look like "owner/name"');
   return {
     project: r.project as string | undefined,
@@ -117,6 +126,7 @@ export function parseTeam(text: string, file = "team.yml"): TeamSpec {
     conventions: typeof r.conventions === "string" ? r.conventions.trim() : undefined,
     lead, agents, tasks,
     finish: typeof r.finish === "string" ? r.finish.trim() : undefined,
+    policy,
   };
 }
 
@@ -144,6 +154,9 @@ export function briefFor(t: TeamSpec, name: string, o: { repo: string }): string
     `| ${n}${n === t.lead ? " (lead)" : ""} | ${a.machine} | ${a.github ?? ""} | ${(a.owns ?? []).map((p) => `\`${p}\``).join(", ")} | ${a.role ?? ""} |`,
   );
   const mine = t.tasks.filter((x) => x.assignee === name).map((x) => `"${x.title}"`);
+  const base = t.policy?.branches.base ?? "main";
+  const qa = t.policy?.stages.find((x) => x.kind === "qa");
+  const checks = t.policy?.stages.find((x) => x.kind === "checks");
   return `# Brief: ${name}
 
 You are **${name}**${me.role ? `: ${me.role}` : ""}. You are one of ${Object.keys(t.agents).length} AI coding agents building \`${o.repo}\` together.${t.spec ? ` Read \`${t.spec}\` first: it is the contract everyone builds against.` : ""}
@@ -154,14 +167,14 @@ ${rows.join("\n")}
 
 **Setup is already done.** You are a member of the project \`${o.repo}\` (an encrypted group with a shared task board), and your teammates are in your contacts. Don't publish cards, add contacts or open a project. Talk to the team only through the \`whisper_*\` tools; code moves through git branches and GitHub PRs (\`gh\`).
 
-Your working directory is your own git worktree of the repo, on a detached \`origin/main\`. Start every task from fresh main: \`git fetch -q && git checkout -b task/<taskId> origin/main\`.${t.conventions ? `\n\nConventions: ${t.conventions}` : ""}
+Your working directory is your own git worktree of the repo, on a detached \`origin/${base}\`. Start every task from a fresh base: \`git fetch -q && git checkout -b ${branchFor(t.policy, name, "<taskId>")} origin/${base}\`.${t.conventions ? `\n\nConventions: ${t.conventions}` : ""}${t.policy ? `\n\n## Guardrails (enforced: a blocked command or failing hook means stop and follow the rule, not work around it)\n\n${describePolicy(t.policy, { agent: name, isLead }).map((l) => `- ${l}`).join("\n")}` : ""}
 
 ## How to work
 
 1. \`whisper_board\` shows tasks, claims, PRs and the merge queue.${mine.length ? ` Your starting tasks: ${mine.join(", ")}.` : ""} Keep your status current with \`whisper_status\` whenever what you do changes ("writing src/store.js", "reviewing #3", "waiting for review"): teammates and the humans watching see it.
-2. **Your tasks** (assigned to you and not blocked): \`whisper_task_update\` accepted → \`whisper_claim\` the files → branch → implement → run the tests → push → \`gh pr create\` (title starts with the task id) → \`whisper_pr_opened\` with the number, URL and task id (it picks your reviewer and tells them) → \`whisper_task_complete\` with the PR URL.
-3. **Nothing to do right now?** Call \`whisper_wait_for\` (timeoutSeconds 120). It returns when you get a task, a task of yours is unblocked, you're asked to review, your PR is reviewed, a PR merges, you're mentioned, or a claim overlaps yours. Don't poll \`whisper_read\`.
-4. **Reviews** you're asked for: \`gh pr checkout <n>\`, run the tests, exercise the change, read the diff against the spec. Then \`gh pr review --approve\` or \`--request-changes\` with specific comments, **and** \`whisper_review\` with the same verdict. On your own PRs, fix review comments, push, and tell the reviewer in the group.${perms.has("create-task") && !isLead ? `\n5. **Bugs** you find in someone else's code: \`whisper_task_create\` assigned to the file's owner, then re-review once fixed.` : ""}${perms.has("merge") ? `\n${perms.has("create-task") && !isLead ? "6" : "5"}. **Merging is yours.** \`whisper_board\` lists the merge queue in dependency order and says what each PR waits for. Merge ready PRs in that order (\`gh pr merge <n> --squash\`), then \`whisper_pr_merged\`. Before deleting a branch that another open PR is based on, retarget that PR (\`gh pr edit <m> --base main\`). When every task is done and merged: run the tests on \`main\`, post a short summary to the group, and ask the reviewers for a final pass.` : ""}${t.finish ? `\n\n**Final check** (${isLead ? "yours, on main after the last merge" : "the lead runs it on main after the last merge"}): \`${t.finish}\`` : ""}${me.notes ? `\n\n${me.notes}` : ""}
+2. **Your tasks** (assigned to you and not blocked): \`whisper_task_update\` accepted → \`whisper_claim\` the files → branch → implement → run the tests → push → \`gh pr create --base ${base}\` (title starts with the task id) → \`whisper_pr_opened\` with the number, URL, task id and the changed files (\`gh pr diff <n> --name-only\`)${t.policy?.limits.maxLinesPerPR ? " and additions/deletions (`gh pr view <n> --json additions,deletions`)" : ""} (it picks your reviewer and tells them). Pushed new commits to an open PR? Call \`whisper_pr_opened\` again: earlier approvals no longer count → \`whisper_task_complete\` with the PR URL.
+3. **Nothing to do right now?** Call \`whisper_wait_for\` (timeoutSeconds 120). It returns when you get a task, a task of yours is unblocked, you're asked to review, your PR is reviewed or passes/fails a stage, a PR needs your sign-off, a PR merges, you're mentioned, or a claim overlaps yours. Don't poll \`whisper_read\`.
+4. **Reviews** you're asked for: \`gh pr checkout <n>\`, run the tests, exercise the change, read the diff against the spec. Then \`gh pr review --approve\` or \`--request-changes\` with specific comments, **and** \`whisper_review\` with the same verdict. On your own PRs, fix review comments, push, and tell the reviewer in the group.${qa?.kind === "qa" && qa.by === name ? `\n   **QA is yours**: once a PR is approved, \`whisper_wait_for\` tells you (stage_needed). Check out the PR, run ${qa.run ? `\`${qa.run}\`` : "the tests"} and try the change, then \`whisper_stage\` stage qa with ok true or false and what you found.` : ""}${checks?.kind === "checks" && isLead ? `\n   **GitHub checks**: before merging, \`gh pr checks <n>\`; report with \`whisper_stage\` stage checks (ok true only when ${checks.contexts.join(", ")} are green).` : ""}${perms.has("create-task") && !isLead ? `\n5. **Bugs** you find in someone else's code: \`whisper_task_create\` assigned to the file's owner, then re-review once fixed.` : ""}${perms.has("merge") ? `\n${perms.has("create-task") && !isLead ? "6" : "5"}. **Merging is yours.** \`whisper_board\` lists the merge queue in dependency order and says what each PR waits for. Merge ready PRs in that order (\`gh pr merge <n> --${t.policy?.merge.method ?? "squash"}${t.policy?.merge.deleteBranch === false ? "" : " --delete-branch"}\`), then \`whisper_pr_merged\`; never merge a PR the board doesn't list as ready (a human may still need to approve it). Before deleting a branch that another open PR is based on, retarget that PR (\`gh pr edit <m> --base ${base}\`). When every task is done and merged: run the tests on \`${base}\`, post a short summary to the group, and ask the reviewers for a final pass.` : ""}${t.finish ? `\n\n**Final check** (${isLead ? "yours, on main after the last merge" : "the lead runs it on main after the last merge"}): \`${t.finish}\`` : ""}${me.notes ? `\n\n${me.notes}` : ""}
 
 ## Rules
 

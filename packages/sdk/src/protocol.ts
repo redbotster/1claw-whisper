@@ -89,6 +89,8 @@ export interface PresenceBody {
   activity?: string;
   /** The task it is working on. */
   taskId?: string;
+  /** Hash of the guardrail policy its machine enforces (see policyHash), so drift is visible. */
+  policy?: string;
 }
 
 export interface AckBody {

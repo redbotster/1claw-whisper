@@ -86,14 +86,15 @@ describe("whisper up (TeamHost)", () => {
 
     // Everyone knows everyone by name, verified.
     for (const h of [...laptop.agents.values(), ...desktop.agents.values()]) {
-      await until(async () => (await h.agent.contacts()).filter((c) => c.trust === "verified").length === 3);
+      await until(async () => (await h.agent.contacts()).filter((c) => c.trust === "verified" && TEAM.agents[c.alias ?? ""]).length === 3);
     }
     // The lead opened the project with the team and tasks; all four agents ran in their worktrees.
     await until(() => [...laptop.agents.values(), ...desktop.agents.values()].every((h) => h.state === "done"));
     const board = await new Coordinator(desktop.agents.get("qa")!.agent).board("acme/kanban");
     expect(board.tasks.map((t) => t.title)).toEqual(["Store", "Server", "UI"]);
     expect(board.tasks[1]!.blockedBy).toHaveLength(1);
-    expect(Object.values(board.project!.team!).map((m) => m.name).sort()).toEqual(["backend", "frontend", "lead", "qa"]);
+    expect(Object.values(board.project!.team!).map((m) => m.name).sort()).toEqual(["backend", "frontend", "lead", "op-desktop", "op-laptop", "qa"]);
+    expect(Object.values(board.project!.team!).filter((m) => m.operator).every((m) => m.can?.length === 0)).toBe(true);
     const fe = desktop.agents.get("frontend")!;
     expect(fe.lines.some((l) => l.includes("hello from frontend"))).toBe(true);
     expect(existsSync(join(fe.worktree, "README.md"))).toBe(true);
@@ -152,4 +153,65 @@ describe("whisper up (TeamHost)", () => {
     key("return");
     expect(await tui).toBe("quit");
   }, 30_000);
+
+  it("runs agents under the policy: guard, settings, signed worktrees, and a human's approval from the other machine", async () => {
+    const bus = new MemoryBus();
+    const { root, clone } = repo();
+    const team = parseTeam(`
+lead: lead
+agents:
+  lead: { machine: laptop, github: a }
+  dev:  { machine: laptop, github: a, owns: [src/] }
+  qa:   { machine: desktop, github: b }
+tasks: [{ id: x, title: X, assignee: dev }]
+policy:
+  branches: { name: "agent/{agent}/{task}" }
+  commits: { sign: ssh, signingKey: per-agent }
+  stages: [{ review: { approvals: 1 } }, { human: { machines: [desktop] } }]
+`);
+    const seen: string[] = [];
+    const agentCommand = { bin: fakeAgent.bin, args: (o: { brief: string; mcpConfig: string; settings?: string }) => (seen.push(o.settings ?? "none"), fakeAgent.args(o)) };
+    const transport = () => new MemoryTransport(bus);
+    const laptopDir = clone("laptop");
+    for (const d of [laptopDir]) execFileSync("git", ["-C", d, "config", "user.email", "t@example.com"]);
+    const laptop = new TeamHost({ repoDir: laptopDir, slug: "acme/guarded", team, machine: "laptop", env: { WHISPER_HOME: join(root, "home") }, transport, agentCommand, registerKeys: false });
+    hosts.push(laptop);
+    const codes: string[] = [];
+    laptop.on("invite", (i) => codes.push(i.code));
+    await laptop.start();
+    const desktop = new TeamHost({ repoDir: clone("desktop"), slug: "acme/guarded", team, machine: "desktop", env: { WHISPER_HOME: join(root, "home2") }, transport, agentCommand, registerKeys: false, joinCode: codes[0] });
+    hosts.push(desktop);
+    await desktop.start();
+    await until(() => [...laptop.agents.values(), ...desktop.agents.values()].every((h) => h.state === "done"));
+
+    // Every agent started with its own guarded settings, and its worktree signs commits.
+    expect(seen).toHaveLength(3);
+    for (const h of [...laptop.agents.values(), ...desktop.agents.values()]) {
+      expect(seen).toContain(h.files!.settings);
+      expect(JSON.parse(readFileSync(h.files!.settings, "utf8")).hooks.PreToolUse[0].hooks[0].command).toContain("guard.js");
+      expect(execFileSync("git", ["-C", h.worktree, "config", "--get", "commit.gpgsign"]).toString().trim()).toBe("true");
+    }
+    expect(laptop.issues).toEqual([]);
+    const devState = JSON.parse(readFileSync(laptop.agents.get("dev")!.files!.state, "utf8"));
+    expect(devState).toMatchObject({ agent: "dev", canMerge: false, branchHint: "agent/dev/<taskId>", sign: "ssh" });
+
+    // The policy is on the board; a PR from dev, approved by qa, waits for a human on the desktop.
+    const dev = new Coordinator(laptop.agents.get("dev")!.agent);
+    const qa = new Coordinator(desktop.agents.get("qa")!.agent);
+    await until(async () => !!(await qa.board("acme/guarded")).project?.policy);
+    await dev.prOpened("acme/guarded", { number: 5, title: "X" });
+    await until(async () => (await qa.board("acme/guarded")).prs.length === 1);
+    await qa.review("acme/guarded", 5, "approved");
+    await until(async () => (await desktop.pendingApprovals()).length === 1);
+    expect(await laptop.pendingApprovals()).toHaveLength(1);
+    await expect(laptop.approve(5, true)).resolves.toBeDefined(); // laptop's human: recorded, but doesn't count (desktop only)
+    const lead = () => JSON.parse(readFileSync(laptop.agents.get("lead")!.files!.state, "utf8"));
+    await until(async () => (await laptop.board())!.prs[0]!.stages.length === 1);
+    await until(() => /a human's approval/.test(lead().waiting["5"] ?? ""));
+    expect(lead().ready).toEqual([]);
+    const gates = await desktop.approve(5, true, "ship it");
+    expect(gates.every((g) => g.ok)).toBe(true);
+    await until(() => lead().ready.includes(5));
+    expect(await desktop.pendingApprovals()).toEqual([]);
+  }, 40_000);
 });

@@ -8,9 +8,11 @@ import { promisify } from "node:util";
 import { execFile } from "node:child_process";
 import { TransportHub, type ContactCard, type Transport } from "@1claw/whisper-core";
 import {
-  acceptInvite, agentFromEnv, agentsOn, briefFor, Coordinator, createInvite, Emitter, machinesOf, resumeInvites, teamByName,
-  type GroupInfo, type PresenceEntry, type TeamSpec, type WhisperAgent,
+  acceptInvite, agentFromEnv, agentsOn, briefFor, Coordinator, createInvite, Emitter, machinesOf, mergeQueue, operatorName, policyHash, resumeInvites, teamByName,
+  type Board, type GroupInfo, type PresenceEntry, type TeamByName, type TeamSpec, type WhisperAgent,
 } from "@1claw/whisper-sdk";
+import { agentFiles, claudeSettings, ensureSigningKey, guardStateFor, registerSigningKey, setupWorktreeGit, signingWorks, withQueue, writeJsonAtomic, type AgentFiles } from "./guardrails.js";
+import type { GuardState } from "./guard.js";
 import { wakuFromEnv } from "@1claw/whisper-transport-waku";
 import { serveStableMcp, type StableEndpoint } from "./endpoint.js";
 
@@ -32,6 +34,19 @@ export interface HostedAgent {
   startedAt?: number;
   /** Why it is waiting, failed or stopped. */
   why?: string;
+  /** Guardrail files (guard state, Claude Code settings, git hooks), when the worktree is set up. */
+  files?: AgentFiles;
+  guard?: GuardState;
+}
+
+/** A PR waiting for a human's approval in the TUI. */
+export interface PendingApproval {
+  number: number;
+  title?: string;
+  url?: string;
+  author: string;
+  /** What else it waits for (besides the human). */
+  also: string[];
 }
 
 export interface RosterEntry {
@@ -58,7 +73,9 @@ export interface HostOptions {
   /** Pair with the lead's machine using its invite code. */
   joinCode?: string;
   /** The coding agent command. Default: claude (Claude Code, headless). */
-  agentCommand?: { bin: string; args: (o: { brief: string; mcpConfig: string }) => string[] };
+  agentCommand?: { bin: string; args: (o: { brief: string; mcpConfig: string; settings?: string }) => string[] };
+  /** Register per-agent signing keys on GitHub (gh). Default true; tests turn it off. */
+  registerKeys?: boolean;
   /** Start agents automatically once their project is ready. Default true. */
   autoStart?: boolean;
   /** Per-agent working trees (git worktrees under .whisper/work/). Default true. */
@@ -88,11 +105,17 @@ export class TeamHost extends Emitter<HostEvents> {
   private stopping = false;
   private ensuring?: Promise<void>;
   readonly invites = new Map<string, string>();
+  /** The person at this machine's TUI: approves human stages. Agents never get its key. */
+  operator?: WhisperAgent;
+  readonly policyHash?: string;
+  /** Problems setting up the guardrails, shown in the TUI. */
+  readonly issues: string[] = [];
 
   constructor(readonly o: HostOptions) {
     super();
     this.local = agentsOn(o.team, o.machine);
     if (!this.local.length) throw new Error(`no agents in the team run on machine "${o.machine}" (machines: ${machinesOf(o.team).join(", ")})`);
+    this.policyHash = o.team.policy ? policyHash(o.team.policy) : undefined;
   }
 
   get team() {
@@ -114,13 +137,32 @@ export class TeamHost extends Emitter<HostEvents> {
   profileOf(name: string) {
     return `${this.o.slug.replace(/[^A-Za-z0-9._-]/g, "_")}.${name}`;
   }
+  /** Team member names and the operators of the team's machines. */
+  private isTeamName(n: string) {
+    return !!this.o.team.agents[n] || machinesOf(this.o.team).some((m) => operatorName(m) === n);
+  }
+  private get operatorNames() {
+    return machinesOf(this.o.team).map(operatorName);
+  }
+  /** Every Whisper identity this host runs: the agents and the operator. */
+  private get identities(): WhisperAgent[] {
+    return [...[...this.agents.values()].map((h) => h.agent), ...(this.operator ? [this.operator] : [])];
+  }
 
   async start(): Promise<void> {
     const env = { ...process.env, ...this.o.env };
     const inner = this.o.transport?.() ?? wakuFromEnv(env);
     this.hub = new TransportHub(inner);
     const home = env.WHISPER_HOME ?? join(homedir(), ".whisper");
+    this.home = home;
     if (this.o.worktrees !== false) await this.prepareGit();
+    const logger = (name: string) => ({ debug: () => {}, warn: (m: string) => (/^waku: (history|backfill)|WHISPER_PASSPHRASE/.test(m) ? undefined : this.log(`${name}: ${m}`, "warn")) });
+    const opName = operatorName(this.o.machine);
+    this.operator = await agentFromEnv({
+      env: { ...env, WHISPER_HOME: home, WHISPER_PROFILE: this.profileOf("operator"), WHISPER_NAME: opName, WHISPER_FRAMEWORK: "human", WHISPER_TRANSPORTS: "hub" },
+      transports: { hub: () => this.hub!.view() },
+      logger: logger(opName),
+    });
 
     for (const name of this.local) {
       const profile = this.profileOf(name);
@@ -128,7 +170,7 @@ export class TeamHost extends Emitter<HostEvents> {
         env: { ...env, WHISPER_HOME: home, WHISPER_PROFILE: profile, WHISPER_NAME: name, WHISPER_FRAMEWORK: "claude-code", WHISPER_TRANSPORTS: "hub" },
         transports: { hub: () => this.hub!.view() },
         // Store-history misses are routine on the public fleet; a fresh store key is expected on first run.
-        logger: { debug: () => {}, warn: (m) => (/^waku: (history|backfill)|WHISPER_PASSPHRASE/.test(m) ? undefined : this.log(`${name}: ${m}`, "warn")) },
+        logger: logger(name),
       });
       await resumeInvites(agent);
       const mcp = await serveStableMcp(agent, join(home, profile));
@@ -138,10 +180,15 @@ export class TeamHost extends Emitter<HostEvents> {
       agent.on("group", (g) => void this.onGroup(h, g));
       agent.on("presence", () => this.changed());
       agent.on("invite", (e) => void this.onPaired(e.cards, `${e.peer.card.name} joined with an invite code`));
+      agent.on("message", () => this.boardChanged());
       if (this.o.worktrees !== false) await this.ensureWorktree(h);
+      if (this.policyHash) await agent.setPresence({ policy: this.policyHash });
     }
-    // Teammates on this machine know each other.
-    for (const a of this.agents.values()) for (const b of this.agents.values()) if (a !== b) await this.trust(a.agent, b.agent.card);
+    this.operator.on("group", () => void this.changedSoon());
+    this.operator.on("message", () => this.boardChanged());
+    if (this.o.worktrees !== false) for (const h of this.agents.values()) await this.setupGuardrails(h);
+    // Teammates on this machine (and its operator) know each other.
+    for (const a of this.identities) for (const b of this.identities) if (a !== b) await this.trust(a, b.card);
     this.log(`${this.local.join(", ")} ready on ${this.o.machine} (one shared ${inner.name} connection)`, "good");
 
     await this.pair();
@@ -179,6 +226,119 @@ export class TeamHost extends Emitter<HostEvents> {
     this.log(`${h.name}: own worktree at ${relative(this.o.repoDir, h.worktree)}`);
   }
 
+  private home = "";
+
+  /** Guard state, Claude Code settings, git hooks and signing for one agent's worktree. */
+  private async setupGuardrails(h: HostedAgent) {
+    const files = agentFiles(join(this.home, this.profileOf(h.name)));
+    const p = this.o.team.policy;
+    let signing;
+    if (p && p.commits.sign === "ssh" && p.commits.signingKey === "per-agent") {
+      signing = await ensureSigningKey(files.dir, `whisper ${this.o.slug} ${h.name}`);
+      if (this.o.registerKeys !== false) {
+        const r = await registerSigningKey(signing, `whisper ${this.o.slug} ${h.name}`);
+        if (r.ok && r.added) this.log(`${h.name}: signing key added to your GitHub account`, "good");
+        if (!r.ok) this.issue(`${h.name}: couldn't add its signing key to GitHub, so its commits won't show as Verified${r.hint ? `. Fix: ${r.hint}, then restart` : ""}`);
+      }
+    }
+    const git = await setupWorktreeGit({ repoDir: this.o.repoDir, worktree: h.worktree, policy: p, files, agent: h.name, slug: this.o.slug, signing });
+    for (const n of git.notes) this.issue(`${h.name}: ${n}`);
+    if (p && p.commits.sign !== "off") {
+      const s = await signingWorks(h.worktree);
+      if (!s.ok) this.issue(`${h.name}: commit signing doesn't work (${s.error}); its commits will be refused`);
+    }
+    h.files = files;
+    h.guard = guardStateFor({
+      team: this.o.team, agent: h.name, worktree: h.worktree, repoDir: this.o.repoDir, whisperHome: this.home,
+      otherWorktrees: this.local.filter((n) => n !== h.name).map((n) => join(this.o.repoDir, ".whisper", "work", n)),
+      chainHooks: git.chainHooks,
+    });
+    await writeJsonAtomic(files.state, h.guard);
+    await writeJsonAtomic(files.settings, claudeSettings({ files, whisperHome: this.home }));
+  }
+
+  private issue(text: string) {
+    if (!this.issues.includes(text)) this.issues.push(text);
+    this.log(text, "warn");
+  }
+
+  private boardTimer?: NodeJS.Timeout;
+  /** Project messages change what may merge: refresh the mergers' guard state (debounced). */
+  private boardChanged() {
+    if (this.boardTimer) return;
+    this.boardTimer = setTimeout(() => {
+      this.boardTimer = undefined;
+      void this.refreshGuards().catch((e) => this.log(`guard refresh failed: ${(e as Error).message}`, "warn"));
+      this.changed();
+    }, 150);
+    this.boardTimer.unref?.();
+  }
+  private changedSoon() {
+    this.boardChanged();
+  }
+
+  async board(): Promise<Board | undefined> {
+    const a = this.agents.get(this.o.team.lead)?.agent ?? this.primary.agent;
+    const g = await this.projectGroup(a);
+    return g ? new Coordinator(a).board(g.id) : undefined;
+  }
+
+  private async refreshGuards() {
+    const mergers = [...this.agents.values()].filter((h) => h.guard?.canMerge && h.files);
+    if (!mergers.length) return;
+    const board = await this.board();
+    if (!board) return;
+    const g = await this.projectGroup(mergers[0]!.agent);
+    const pres = g ? await mergers[0]!.agent.presence(g.id) : [];
+    for (const h of mergers) {
+      const st = withQueue(h.guard!, board);
+      // A PR from a machine running different guardrails doesn't merge until the machines agree.
+      if (this.policyHash) {
+        for (const n of [...st.ready]) {
+          const pr = board.prs.find((p) => p.number === n)!;
+          const theirs = pres.find((x) => x.agentId === pr.author)?.policy;
+          if (theirs && theirs !== this.policyHash) {
+            st.ready = st.ready.filter((x) => x !== n);
+            st.waiting[String(n)] = `its author's machine enforces a different policy (${theirs}, here ${this.policyHash}): git pull and restart whisper up there`;
+          }
+        }
+      }
+      await writeJsonAtomic(h.files!.state, st);
+    }
+  }
+
+  /** PRs waiting for a human's approval (the human stage is open). */
+  async pendingApprovals(): Promise<PendingApproval[]> {
+    const board = await this.board();
+    if (!board) return [];
+    const name = (id: string) => board.project?.team?.[id]?.name ?? id.slice(0, 10);
+    return mergeQueue(board)
+      .filter((q) => q.gates.some((x) => x.gate === "human" && !x.ok && x.who === "human"))
+      .map((q) => ({ number: q.pr.number, title: q.pr.title, url: q.pr.url, author: name(q.pr.author), also: q.gates.filter((x) => !x.ok && x.gate !== "human").map((x) => x.detail) }));
+  }
+
+  /** The human at this TUI approves (or rejects) a PR's human stage. */
+  async approve(number: number, ok: boolean, note?: string) {
+    if (!this.operator) throw new Error("not started");
+    const g = await this.projectGroup(this.operator);
+    if (!g) throw new Error("this machine's operator isn't in the project yet (the lead adds it once paired)");
+    const gates = await new Coordinator(this.operator).stageResult(g.id, number, "human", ok, note);
+    this.boardChanged();
+    return gates;
+  }
+
+  /** Machines whose agents report a different policy than this one. */
+  async policyDrift(): Promise<Array<{ name: string; policy: string }>> {
+    if (!this.policyHash) return [];
+    const p = this.primary.agent;
+    const g = await this.projectGroup(p);
+    if (!g) return [];
+    const board = await new Coordinator(p).board(g.id);
+    const out: Array<{ name: string; policy: string }> = [];
+    for (const e of await p.presence(g.id)) if (e.policy && e.policy !== this.policyHash) out.push({ name: board.project?.team?.[e.agentId]?.name ?? e.agentId.slice(0, 10), policy: e.policy });
+    return out;
+  }
+
   // ---------------------------------------------------------------- pairing
 
   private async trust(a: WhisperAgent, card: ContactCard) {
@@ -193,14 +353,15 @@ export class TeamHost extends Emitter<HostEvents> {
 
   /** Remote team members this machine doesn't know yet. */
   private async unknownRemotes(): Promise<string[]> {
+    // Operators come with their machine's cards; only agents decide whether pairing is needed.
     const contacts = await this.primary.agent.contacts();
     return Object.keys(this.o.team.agents).filter((n) => !this.local.includes(n) && !contacts.some((c) => c.alias === n));
   }
 
   private async onPaired(cards: ContactCard[], how: string) {
-    const remote = cards.filter((c) => this.o.team.agents[c.name] && !this.local.includes(c.name));
-    const ignored = cards.filter((c) => !remote.includes(c));
-    for (const h of this.agents.values()) for (const c of remote) await this.trust(h.agent, c);
+    const remote = cards.filter((c) => this.isTeamName(c.name) && !this.local.includes(c.name) && c.id !== this.operator?.id);
+    const ignored = cards.filter((c) => !remote.includes(c) && c.id !== this.operator?.id && !this.local.includes(c.name));
+    for (const a of this.identities) for (const c of remote) await this.trust(a, c);
     this.log(`${how}: ${remote.map((c) => c.name).join(", ") || "no team members"}${ignored.length ? ` (ignored: ${ignored.map((c) => c.name).join(", ")})` : ""}`, "good");
     await this.ensureProject();
     this.changed();
@@ -222,9 +383,9 @@ export class TeamHost extends Emitter<HostEvents> {
   }
 
   async makeInvite(machine: string): Promise<string> {
-    const share = [...this.agents.values()].map((h) => h.agent.card);
+    const share = this.identities.map((a) => a.card);
     // Also hand over remote teammates we already know, so a later machine learns everyone.
-    for (const c of await this.primary.agent.contacts()) if (this.o.team.agents[c.alias ?? ""] && c.trust === "verified" && !share.some((x) => x.id === c.card.id)) share.push(c.card);
+    for (const c of await this.primary.agent.contacts()) if (this.isTeamName(c.alias ?? "") && c.trust === "verified" && !share.some((x) => x.id === c.card.id)) share.push(c.card);
     const inv = await createInvite(this.primary.agent, { label: `${this.o.slug} @${machine}`, share });
     this.invites.set(machine, inv.code);
     const command = `whisper up --repo ${this.o.slug} --machine ${machine} --join ${inv.code}`;
@@ -236,7 +397,7 @@ export class TeamHost extends Emitter<HostEvents> {
 
   async join(code: string) {
     this.log(`pairing with code ${code}…`);
-    const share = [...this.agents.values()].filter((h) => h !== this.primary).map((h) => h.agent.card);
+    const share = this.identities.filter((a) => a !== this.primary.agent).map((a) => a.card);
     const r = await acceptInvite(this.primary.agent, code, { share, timeoutMs: 10 * 60_000 });
     await this.onPaired(r.cards, `paired with ${r.peer.card.name}${r.label ? ` (${r.label})` : ""}`);
   }
@@ -249,7 +410,7 @@ export class TeamHost extends Emitter<HostEvents> {
     const fromLead = this.local.includes(this.o.team.lead) || (leadContact && full?.members.some((m) => m.id === leadContact.card.id && m.admin));
     if (fromLead) {
       for (const m of g.members) {
-        if (m.id === h.agent.id || !this.o.team.agents[m.name] || this.local.includes(m.name)) continue;
+        if (m.id === h.agent.id || !this.isTeamName(m.name) || this.local.includes(m.name) || m.id === this.operator?.id) continue;
         const card = (await h.agent.groupMemberCards(g.id)).find((c) => c.id === m.id);
         if (card) await this.trust(h.agent, card);
       }
@@ -284,7 +445,8 @@ export class TeamHost extends Emitter<HostEvents> {
         this.log(`project opens once everyone is paired: waiting for ${missing.join(", ")}`);
         return;
       }
-      await coord.openProject({ repo: this.o.slug, members: others, team: teamByName(this.o.team), conventions: this.o.team.conventions });
+      const ops = this.operatorNames.filter((n) => contacts.some((c) => c.alias === n));
+      await coord.openProject({ repo: this.o.slug, members: [...others, ...ops], team: this.teamWithOperators(ops), conventions: this.o.team.conventions, policy: this.o.team.policy });
       const ids = new Map<string, string>();
       for (const t of this.o.team.tasks) {
         const r = await coord.createTask(this.o.slug, {
@@ -297,19 +459,37 @@ export class TeamHost extends Emitter<HostEvents> {
       return;
     }
     const memberIds = new Set(g.members.map((m) => m.id));
-    const add = known.filter((n) => !memberIds.has(contacts.find((c) => c.alias === n)!.card.id));
+    const ops = this.operatorNames.filter((n) => contacts.some((c) => c.alias === n));
+    const add = [...known, ...ops].filter((n) => !memberIds.has(contacts.find((c) => c.alias === n)!.card.id));
     if (add.length) {
       await lead.agent.addMembers(g.id, add);
       this.log(`added ${add.join(", ")} to the project`, "good");
     }
-    const board = await coord.board(g.id);
-    const want = teamByName(this.o.team);
+    let board = await coord.board(g.id);
+    const want = this.teamWithOperators(ops);
     const have = Object.fromEntries(Object.values(board.project?.team ?? {}).map((m) => [m.name, m]));
-    const differs = Object.keys(want.members).length !== Object.keys(have).length || Object.entries(want.members).some(([n, m]) => JSON.stringify({ ...m, name: n }) !== JSON.stringify(have[n] && { role: have[n].role, machine: have[n].machine, github: have[n].github, owns: have[n].owns, can: have[n].can, name: n }));
+    const norm = (n: string, m: Record<string, unknown> | undefined) => m && JSON.stringify({ name: n, role: m.role, machine: m.machine, github: m.github, owns: m.owns, can: m.can, operator: m.operator });
+    const differs = Object.keys(want.members).length !== Object.keys(have).length || Object.entries(want.members).some(([n, m]) => norm(n, m) !== norm(n, have[n] as unknown as Record<string, unknown>));
     if (differs && known.length === others.length) {
       await coord.setTeam(g.id, want);
       this.log("team roles updated from team.yml", "good");
+      board = await coord.board(g.id);
     }
+    const boardPolicy = board.project?.policy ? policyHash(board.project.policy) : undefined;
+    if (boardPolicy !== this.policyHash) {
+      await coord.setPolicy(g.id, this.o.team.policy);
+      this.log(this.o.team.policy ? `guardrails published to the team (policy ${this.policyHash})` : "guardrails removed from the board (team.yml has no policy)", "good");
+    }
+  }
+
+  /** The team from team.yml plus the operators known so far (they may only pass human stages). */
+  private teamWithOperators(ops: string[]): TeamByName {
+    const t = teamByName(this.o.team);
+    for (const m of machinesOf(this.o.team)) {
+      const n = operatorName(m);
+      if (ops.includes(n)) t.members[n] = { role: `the human at ${m}'s TUI`, machine: m, operator: true, can: [] };
+    }
+    return t;
   }
 
   // ---------------------------------------------------------------- coding agents
@@ -333,9 +513,13 @@ export class TeamHost extends Emitter<HostEvents> {
     h.logFile = join(logDir, `${name}-${new Date().toISOString().replace(/[:.]/g, "-")}.jsonl`);
     const cmd = this.o.agentCommand ?? {
       bin: env.WHISPER_AGENT_BIN ?? "claude",
-      args: ({ brief, mcpConfig }) => ["-p", brief, "--mcp-config", mcpConfig, "--strict-mcp-config", "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"],
+      // Permission prompts can't be answered headless, so prompts are off; the guardrails come from the
+      // settings file instead (deny rules and the guard hook apply even with prompts off).
+      args: ({ brief, mcpConfig, settings }) => ["-p", brief, "--mcp-config", mcpConfig, "--strict-mcp-config", ...(settings ? ["--settings", settings] : []), "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"],
     };
-    const proc = spawn(cmd.bin, cmd.args({ brief, mcpConfig: h.mcp.configFile }), { cwd: h.worktree, env, stdio: ["ignore", "pipe", "pipe"] });
+    if (this.o.worktrees !== false && !h.files) throw new Error(`${name}'s guardrails aren't set up; not starting it unguarded`);
+    if (h.files) await this.refreshGuards().catch(() => {});
+    const proc = spawn(cmd.bin, cmd.args({ brief, mcpConfig: h.mcp.configFile, settings: h.files?.settings }), { cwd: h.worktree, env, stdio: ["ignore", "pipe", "pipe"] });
     const log: WriteStream = createWriteStream(h.logFile, { flags: "a" });
     h.proc = proc;
     h.state = "running";
@@ -467,6 +651,7 @@ export class TeamHost extends Emitter<HostEvents> {
       await h.mcp.close().catch(() => {});
       await h.agent.stop().catch(() => {});
     }
+    await this.operator?.stop().catch(() => {});
   }
 }
 

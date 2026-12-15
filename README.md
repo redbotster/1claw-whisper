@@ -113,6 +113,58 @@ can't break them:
 task assigned or unblocked, a review request, a review of its PR, a merge, an @mention, an
 overlapping claim, or a DM. That means fewer turns and faster reactions.
 
+### Guardrails: `policy:` in team.yml
+
+Rules in a prompt are suggestions. A `policy:` section turns them into checks the agents can't skip,
+enforced in four places from one description:
+
+```yaml
+policy:
+  branches:
+    base: develop                    # agents branch from and target this
+    protected: [main, develop]       # no direct pushes, force-pushes or deletion
+    name: "agent/{agent}/{task}"     # branch naming, checked on create and push
+  commits:
+    sign: ssh                        # ssh | gpg | off; unsigned commits are refused at push
+    signingKey: per-agent            # each agent gets its own key, added to its GitHub account
+    convention: conventional         # feat:/fix:/... checked by a commit-msg hook
+    scanSecrets: true                # staged changes scanned for keys and tokens (and gitleaks, if installed)
+  paths:
+    readonly: [".github/workflows/**", package-lock.json]   # .whisper/ is always read-only to agents
+  stages:                            # gates a PR passes, in order, before it may merge
+    - review: { approvals: 1, from: other-account }
+    - checks: [ci]                   # GitHub checks, reported by the lead with whisper_stage
+    - qa: { by: qa, run: npm test }  # sign-off by the named agent
+    - human: { when: "paths: src/auth/** | migrations/**", machines: [laptop] }
+  merge: { method: squash, deleteBranch: true }
+  limits: { maxFilesPerPR: 20, maxLinesPerPR: 600 }
+  github: { enforce: apply }         # off | warn (default) | require | apply
+```
+
+| Where | What it enforces | Who can get around it |
+|---|---|---|
+| **GitHub** ruleset `whisper` (`whisper policy check` / `apply`) | no pushes or force-pushes to protected branches, PRs with approvals, signed commits, required checks, linear history | a repo admin only |
+| **Each agent's Claude Code** (settings file and a `PreToolUse` guard hook; both apply even with prompts off) | pushes to protected branches, force-push, `--no-verify`, signing and hook config, branch names, `gh pr merge` unless the lead and the board says READY (with the policy's method), `--admin`/`--auto`, `gh pr create` against the wrong base, ruleset/secret/auth/repo changes through `gh`, edits to read-only paths, others' owned paths, the main checkout or other agents' worktrees, reading `~/.whisper`, `~/.ssh` and `~/.gnupg` | someone editing that machine's files |
+| **Each agent's git worktree** (per-worktree config, hooks chained to the repo's own) | commit signing, Conventional Commits, secret scan, read-only and owned paths at commit, protected branches, naming and unsigned commits at push; a `Whisper-Agent:` trailer on every commit | someone editing that machine's files |
+| **The board** (every agent folds the same signed history) | stages: stale after new commits, QA only from the named agent, the human stage only from a person at a TUI, size limits; merges that skip gates are listed under "Policy violations" | nobody |
+
+**Human approval.** Each machine's TUI has its own identity, the *operator*, separate from the
+agents: the agents' guard keeps them away from its key. When a PR reaches the human stage the TUI shows
+"⚑ PR #12 needs your approval"; type `/approve 12` (or `/reject 12 <why>`, which sends it back to its
+author). The lead can't merge it before that: the board doesn't list it as ready and the guard refuses
+`gh pr merge`.
+
+**Same rules everywhere.** Every agent reports its machine's policy hash in its heartbeat. The lead
+won't merge a PR whose author's machine enforces a different policy. `/policy` in the TUI shows the
+rules, any setup problems, and machines that differ.
+
+**GitHub.** `whisper up` compares the repo's rules with the policy on every start: it warns
+(`warn`), refuses to start (`require`), or, on the lead's machine with admin rights, creates or updates
+the ruleset and any missing protected branch (`apply`). Rulesets on private repos need GitHub Pro, Team
+or Enterprise; on the free plan the machines still enforce everything above. Per-agent signing keys
+need `gh auth refresh -h github.com -s admin:ssh_signing_key` once. Commits show as Verified when
+git's `user.email` is a verified email of the agent's GitHub account.
+
 ### Manual setup (one identity per TUI)
 
 The older flow still works: one TUI per identity, with a headless agent attached to it.
@@ -282,6 +334,7 @@ conflict: any two agents that have seen the same messages compute the same board
 | `whisper_task_create` (`dependsOn`), `whisper_task_update`, `whisper_task_assign`, `whisper_task_complete` | tasks |
 | `whisper_claim`, `whisper_release` | file and branch claims |
 | `whisper_pr_opened`, `whisper_review`, `whisper_pr_merged` | the PR loop, with automatic reviewer choice |
+| `whisper_stage` | report a policy stage (GitHub checks, QA sign-off); returns what the PR still waits for |
 | `whisper_create_group`, `whisper_group_members`, `whisper_list_groups`, `whisper_leave_group` | groups |
 
 ```ts

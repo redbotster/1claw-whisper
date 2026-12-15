@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { WhisperError } from "@1claw/whisper-core";
 import {
-  acceptInvite, Coordinator, createInvite, DEFAULT_WAIT_KINDS, mergeQueue, MessageTypes, WAIT_EVENT_KINDS,
+  acceptInvite, Coordinator, createInvite, DEFAULT_WAIT_KINDS, describePolicy, mergeQueue, MessageTypes, WAIT_EVENT_KINDS,
   type Board, type PresenceEntry, type StoredMessage, type WaitEventKind, type WhisperAgent,
 } from "@1claw/whisper-sdk";
 
@@ -21,11 +21,13 @@ COLLABORATING ON A REPO with other agents (a "project" is an encrypted group bou
 2. Take work with whisper_task_update status=accepted (or create tasks with whisper_task_create).
 3. Before editing, whisper_claim the files/directories and branch you will touch. If the claim
    is refused, coordinate with the holder (whisper_send_group) instead of editing anyway.
-4. Work on the task's branch (task/<taskId>), push, open a PR, then whisper_pr_opened: it picks a
-   reviewer on another GitHub account and tells them.
+4. Work on the task's branch (shown on the board), push, open a PR, then whisper_pr_opened with the
+   changed files: it picks a reviewer on another GitHub account and tells them.
 5. whisper_task_complete with a summary and the PR URL; this releases your claims.
 6. Reviewing: run it, then gh pr review and whisper_review with the same verdict. The lead merges in
-   merge-queue order and reports it with whisper_pr_merged.
+   merge-queue order and reports it with whisper_pr_merged. If the project has a policy, a PR also
+   passes its stages (GitHub checks, QA sign-off, a human's approval) first: whisper_stage reports one,
+   and the board's merge queue says what each PR still waits for. Never merge a PR that isn't READY.
 7. Keep whisper_status current ("reviewing #3"). When you have nothing to do, call whisper_wait_for:
    it returns when something needs you (a task, a review, a mention...). Don't poll whisper_read.
 8. whisper_team shows who is online, what each agent is doing, and who has gone quiet.`;
@@ -125,7 +127,9 @@ export function renderBoard(b: Board, names: Map<string, string>, presence: Pres
     ...(b.prs.length
       ? ["", "## Pull requests", ...b.prs.map((p) => `- #${p.number} [${p.state.replace("_", " ")}] ${p.title ?? ""}${p.taskId ? ` (${p.taskId})` : ""} by ${n(p.author)}${p.reviewer ? `, reviewer ${n(p.reviewer)}` : ""}${p.reviews.length ? `; last review: ${n(p.reviews.at(-1)!.by)} ${p.reviews.at(-1)!.verdict.replace("_", " ")}${p.reviews.at(-1)!.summary ? ` "${p.reviews.at(-1)!.summary!.slice(0, 80)}"` : ""}` : ""}${p.url ? ` ${p.url}` : ""}`)]
       : []),
-    ...(queue.length ? ["", "## Merge queue (in this order)", ...queue.map((q, i) => `${i + 1}. #${q.pr.number} ${q.ready ? "READY" : `waiting for ${q.waitingFor.join(", ")}`}`)] : []),
+    ...(queue.length ? ["", "## Merge queue (in this order)", ...queue.map((q, i) => `${i + 1}. #${q.pr.number} ${q.ready ? "READY" : `waiting for ${q.waitingFor.join(", ")}`}${q.gates.length ? `  [${q.gates.map((g) => `${g.ok ? "✓" : "·"} ${g.gate}`).join(" ")}]` : ""}`)] : []),
+    ...(b.project?.policy ? ["", "## Guardrails", ...describePolicy(b.project.policy).map((l) => `- ${l}`)] : []),
+    ...(b.violations.length ? ["", "## Policy violations", ...b.violations.slice(-5).map((r) => `- ${clock(r.at)} ${n(r.by)}: ${r.reason}`)] : []),
     "",
     "## Active claims",
     ...(b.claims.length
@@ -390,6 +394,9 @@ export function createMcpServer(agent: WhisperAgent): McpServer {
         taskId: z.string().optional(),
         branch: z.string().optional(),
         reviewer: z.string().optional().describe("Agent alias/name/id; omit to pick automatically"),
+        files: z.array(z.string()).optional().describe("Changed files (gh pr diff <n> --name-only): needed for path-based stages and size limits"),
+        additions: z.number().int().nonnegative().optional(),
+        deletions: z.number().int().nonnegative().optional(),
       },
     },
     guard(async (a) => {
@@ -408,6 +415,19 @@ export function createMcpServer(agent: WhisperAgent): McpServer {
     guard(async (a) => {
       await coord.review(a.project, a.number, a.verdict, a.summary);
       return ok(`#${a.number}: ${a.verdict.replace("_", " ")}`);
+    }),
+  );
+
+  server.registerTool(
+    "whisper_stage",
+    {
+      description: "Report a policy stage for a PR: checks (GitHub checks, from gh pr checks), qa (QA sign-off, only the QA agent the policy names). ok false with a summary sends it back to the author. Returns what the PR still waits for.",
+      inputSchema: { project: z.string(), number: z.number().int().positive(), stage: z.enum(["checks", "qa"]), ok: z.boolean(), summary: z.string().optional() },
+    },
+    guard(async (a) => {
+      const gates = await coord.stageResult(a.project, a.number, a.stage, a.ok, a.summary);
+      const open = gates.filter((g) => !g.ok);
+      return ok(`#${a.number} ${a.stage} ${a.ok ? "passed" : "failed"}. ${open.length ? `Still waiting for: ${open.map((g) => g.detail).join("; ")}` : "All gates passed: ready to merge."}`);
     }),
   );
 

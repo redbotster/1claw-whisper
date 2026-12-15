@@ -1347,6 +1347,7 @@ export class WhisperAgent extends Emitter<AgentEvents> {
         status: ["online", "busy", "away", "offline"].includes(b.status) ? b.status : "online",
         activity: typeof b.activity === "string" ? b.activity.slice(0, 200) : undefined,
         taskId: typeof b.taskId === "string" ? b.taskId.slice(0, 64) : undefined,
+        policy: typeof b.policy === "string" ? b.policy.slice(0, 64) : undefined,
         agentId: m.from,
         groupId: g.id,
         at: m.ts,

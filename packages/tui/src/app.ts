@@ -28,6 +28,8 @@ const HOST_HELP = [
   "/agents                    the team: who's online, what each is doing     /view <name>  show an agent's output",
   "/agent start|stop|restart <name>   control a local agent                  /logs <name>  its log file",
   "/invite [machine]          a new pairing code for another machine         /join <code>  pair with the lead's machine",
+  "/approve <pr> [note]       pass a PR's human stage (you, not an agent)     /reject <pr> <why>  send it back",
+  "/policy                    the guardrails this machine enforces, and any problems with them",
   "Messages you type go from this machine's first agent (the lead, if it runs here).",
   "",
 ];
@@ -106,6 +108,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
     const s = Math.round((Date.now() - ms) / 1000);
     return s < 60 ? `${s}s` : s < 3600 ? `${Math.round(s / 60)}m` : `${Math.round(s / 3600)}h`;
   };
+  const announced = new Set<string>();
   const refreshAgents = async () => {
     if (!host) return;
     const roster = await host.roster();
@@ -122,6 +125,23 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
         [st2.padEnd(10), r.local ? (STATE_STYLE[r.state ?? ""] ?? "") : fresh && r.status !== "offline" ? "green" : "gray"],
         [r.activity ? ` ${r.activity}` : h?.why ? ` ${h.why}` : "", h?.state === "failed" ? "red" : ""],
       ]);
+    }
+    const pend = await host.pendingApprovals().catch(() => []);
+    for (const p of pend) {
+      const key = `${p.number}`;
+      if (!announced.has(key)) {
+        announced.add(key);
+        notice(`⚑ PR #${p.number} by ${p.author} needs your approval: /approve ${p.number} (or /reject ${p.number} <why>)${p.url ? `  ${p.url}` : ""}`, "cyan");
+      }
+    }
+    for (const k of [...announced]) if (!pend.some((p) => `${p.number}` === k)) announced.delete(k);
+    if (pend.length) {
+      lines.push([["", ""]], [["NEEDS YOUR APPROVAL", "bold"]]);
+      for (const p of pend) lines.push([[` #${p.number} `, "cyan"], [`${p.title ?? ""} by ${p.author}`, ""], [p.also.length ? `  (also waiting for ${p.also.join("; ")})` : "  (everything else passed)", "gray"], [`  /approve ${p.number}`, "cyan"]]);
+    }
+    if (host.issues.length) {
+      lines.push([["", ""]], [["GUARDRAIL PROBLEMS", "bold"]]);
+      for (const i of host.issues.slice(-4)) lines.push([[` ! ${i}`, "yellow"]]);
     }
     const v = viewing && host.agents.get(viewing);
     if (v) {
@@ -368,6 +388,37 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
         const m = args[0] ?? machines[0];
         if (!m) throw new Error("every agent in the team runs on this machine");
         await host.makeInvite(m);
+        return;
+      }
+      case "/approve":
+      case "/reject": {
+        if (!host) throw new Error(`${cmd} is for whisper up`);
+        const n = Number(String(args[0] ?? "").replace(/^#/, ""));
+        if (!Number.isInteger(n) || n <= 0) throw new Error(`usage: ${cmd} <pr number> ${cmd === "/reject" ? "<why>" : "[note]"}`);
+        const note = args.slice(1).join(" ") || undefined;
+        if (cmd === "/reject" && !note) throw new Error("say why, so the author can fix it: /reject <pr> <why>");
+        const gates = await host.approve(n, cmd === "/approve", note);
+        const open = gates.filter((g) => !g.ok);
+        notice(cmd === "/approve" ? `#${n} approved by you. ${open.length ? `Still waiting for: ${open.map((g) => g.detail).join("; ")}` : "Ready to merge: the lead merges it next."}` : `#${n} sent back to its author: ${note}`, cmd === "/approve" ? "green" : "yellow");
+        return refreshAgents();
+      }
+      case "/policy": {
+        if (!host) throw new Error("/policy is for whisper up");
+        const { describePolicy } = await import("@1claw/whisper-sdk");
+        const p = host.team.policy;
+        const drift = await host.policyDrift();
+        leaveAlt();
+        await pressEnter([
+          "",
+          p ? `\x1b[1mGuardrails (policy ${host.policyHash})\x1b[0m` : "\x1b[1mNo policy: section in team.yml\x1b[0m: only the board's defaults (one review) and the agent guard apply.",
+          ...(p ? describePolicy(p).map((l) => `  - ${l.replace(/`/g, "")}`) : []),
+          "",
+          "Enforced here: each agent's Claude Code runs with a guard hook and deny rules; its worktree has git hooks" + (p && p.commits.sign !== "off" ? " and commit signing" : "") + "; .whisper/ is read-only to agents.",
+          ...(host.issues.length ? ["", "\x1b[33mProblems:\x1b[0m", ...host.issues.map((i) => `  ! ${i}`)] : []),
+          ...(drift.length ? ["", "\x1b[33mOther machines enforce a different policy:\x1b[0m", ...drift.map((d) => `  ! ${d.name}: ${d.policy} (here ${host.policyHash}); their PRs won't merge until they git pull and restart`)] : []),
+          "",
+          "GitHub side: whisper policy check  /  whisper policy apply",
+        ].join("\n"));
         return;
       }
       case "/join": {

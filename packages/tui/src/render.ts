@@ -1,5 +1,5 @@
 import type { WhisperMessage } from "@1claw/whisper-core";
-import type { Board, WireEvent } from "@1claw/whisper-sdk";
+import { prGates, type Board, type WireEvent } from "@1claw/whisper-sdk";
 
 // ------------------------------------------------------------------ styled text
 export type Style = "dim" | "bold" | "cyan" | "green" | "yellow" | "red" | "magenta" | "gray" | "inverse" | "blue" | "";
@@ -177,8 +177,9 @@ function boardLines(b: Board | undefined, st: FrameState): Line[] {
     [["TASKS", "bold"]],
     ...(b.tasks.length ? b.tasks.map((t): Line => [[` ${(t.blockedBy?.length && t.status === "open" ? "blocked" : t.status).padEnd(11)} `, t.blockedBy?.length && t.status === "open" ? "gray" : statusStyle(t.status)], [`${t.taskId} `, "bold"], [`${t.title} `, ""], [`→ ${n(t.assignee)}`, "gray"], [t.blockedBy?.length ? `  after ${t.blockedBy.map((d) => b.tasks.find((x) => x.taskId === d)?.title ?? d).join(", ")}` : "", "gray"]]) : [[[" (none)", "gray"]] as Line]),
     ...(b.prs.length
-      ? [[["", ""]] as Line, [["PULL REQUESTS", "bold"]] as Line, ...b.prs.map((p): Line => [[` #${String(p.number).padEnd(4)} `, "bold"], [p.state.replace("_", " ").padEnd(18), p.state === "merged" ? "green" : p.state === "approved" ? "cyan" : p.state === "changes_requested" ? "red" : "yellow"], [`${p.title ?? ""} `, ""], [`by ${n(p.author)}${p.reviewer ? `, review ${n(p.reviewer)}` : ""}`, "gray"]])]
+      ? [[["", ""]] as Line, [["PULL REQUESTS", "bold"]] as Line, ...b.prs.map((p): Line => [[` #${String(p.number).padEnd(4)} `, "bold"], [p.state.replace("_", " ").padEnd(18), p.state === "merged" ? "green" : p.state === "approved" ? "cyan" : p.state === "changes_requested" ? "red" : "yellow"], [`${p.title ?? ""} `, ""], [`by ${n(p.author)}${p.reviewer ? `, review ${n(p.reviewer)}` : ""}`, "gray"], ...(p.state === "merged" ? [] : prGates(b, p).map((g): Seg => [`  ${g.ok ? "✓" : "·"}${g.gate}`, g.ok ? "green" : g.who === "human" ? "cyan" : "gray"]))])]
       : []),
+    ...(b.violations.length ? [[["", ""]] as Line, [["POLICY VIOLATIONS", "red"]] as Line, ...b.violations.slice(-4).map((v): Line => [[` ${n(v.by)}: ${v.reason}`, "red"]])] : []),
     [["", ""]],
     [["CLAIMS", "bold"]],
     ...(b.claims.length ? b.claims.map((c): Line => [[` ${n(c.by).padEnd(10)} `, "yellow"], [[...c.paths, ...(c.branch ? [`branch ${c.branch}`] : [])].join(", "), ""], [c.taskId ? `  (${c.taskId})` : "", "gray"]]) : [[[" (none)", "gray"]] as Line]),
