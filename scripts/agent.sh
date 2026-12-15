@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # Runs a headless Claude Code agent that coordinates with other agents over Whisper.
 #
-#   pnpm agent <name> [--repo DIR] [--prompt-file FILE] [--profile P] [--max-restarts N] [--check]
+#   pnpm agent <name> [--repo DIR] [--prompt-file FILE] [--profile P] [--max-restarts N] [--check] [--new-identity]
 #
 # It attaches to the Whisper TUI running with profile <name> (same identity and contacts; the TUI
 # shows every message the agent sends and receives), checks prerequisites first, and restarts the
-# agent if its Whisper connection drops (e.g. the TUI was restarted).
+# agent if its Whisper connection drops (e.g. the TUI was restarted). If the repo already has a published
+# card for <name> (.whisper/agents/<name>.card), the agent keeps that identity: it uses whichever local
+# profile holds it, and refuses to start under a different one unless you pass --new-identity.
 set -uo pipefail
 
 WHISPER_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 # pnpm runs scripts from the workspace root; INIT_CWD is where the user ran it.
-NAME="" REPO="${INIT_CWD:-$PWD}" PROMPT_FILE="" PROFILE="" MAX_RESTARTS=5 CHECK_ONLY=0
+NAME="" REPO="${INIT_CWD:-$PWD}" PROMPT_FILE="" PROFILE="" MAX_RESTARTS=5 CHECK_ONLY=0 NEW_IDENTITY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --repo) REPO="$2"; shift 2 ;;
@@ -18,7 +20,8 @@ while [ $# -gt 0 ]; do
     --profile) PROFILE="$2"; shift 2 ;;
     --max-restarts) MAX_RESTARTS="$2"; shift 2 ;;
     --check) CHECK_ONLY=1; shift ;;
-    -h|--help) sed -n 2,9p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --new-identity) NEW_IDENTITY=1; shift ;;
+    -h|--help) sed -n 2,12p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
     *) NAME="$1"; shift ;;
   esac
@@ -33,7 +36,7 @@ check() { # check <ok?> <what> <fix>
   if [ "$1" = 0 ]; then green "  ✓ $2"; else red "  ✗ $2"; printf '      fix: %s\n' "$3"; FAIL=1; fi
 }
 
-echo "Checking prerequisites for agent \"$NAME\""
+echo "Checking prerequisites for agent \"$NAME\" on $(hostname -s)"
 node -e 'process.exit(+process.versions.node.split(".")[0] >= 22 ? 0 : 1)' 2>/dev/null; check $? "Node 22+" "install Node 22 or newer (https://nodejs.org)"
 [ -f "$WHISPER_DIR/packages/mcp/dist/bin.js" ]; check $? "Whisper is built" "cd $WHISPER_DIR && pnpm install && pnpm build"
 command -v claude >/dev/null; check $? "Claude Code CLI on PATH" "npm install -g @anthropic-ai/claude-code, then run 'claude' once to sign in"
@@ -55,24 +58,62 @@ else
   check 1 "GitHub CLI (gh) on PATH" "brew install gh && gh auth login   (agents use it to open and review PRs)"
 fi
 
-ATTACH="$WHOME/$PROFILE/mcp.json"
-tui_url() { node -e 'try{console.log(require(process.argv[1]).mcpServers.whisper.url)}catch{process.exit(1)}' "$ATTACH" 2>/dev/null; }
-tui_up() { [ -f "$ATTACH" ] && curl -s -o /dev/null -m 3 "$(tui_url)"; }
+attach_file() { echo "$WHOME/$1/mcp.json"; }
+tui_url() { node -e 'try{console.log(require(process.argv[1]).mcpServers.whisper.url)}catch{process.exit(1)}' "$(attach_file "$1")" 2>/dev/null; }
+tui_up() { [ -f "$(attach_file "$1")" ] && curl -s -o /dev/null -m 3 "$(tui_url "$1")"; }
 # A TUI that has run for this profile before may still be starting (connecting to Waku): give it a minute.
-if ! tui_up && [ -f "$WHOME/$PROFILE/mcp-endpoint.json" ] && [ "$CHECK_ONLY" = 0 ]; then
+if ! tui_up "$PROFILE" && [ -f "$WHOME/$PROFILE/mcp-endpoint.json" ] && [ "$CHECK_ONLY" = 0 ]; then
   dim "  - waiting up to 60 s for the Whisper TUI (profile $PROFILE) to come up…"
-  for _ in $(seq 1 30); do tui_up && break; sleep 2; done
+  for _ in $(seq 1 30); do tui_up "$PROFILE" && break; sleep 2; done
 fi
-if tui_up; then
-  check 0 "Whisper TUI running for profile \"$PROFILE\" (agent will use its identity)" ""
-  MCP_CONFIG="$ATTACH"
+if tui_up "$PROFILE"; then USE="$PROFILE" MODE=tui; else USE="agent-$NAME" MODE=stdio; fi
+
+# Keep the identity the team already knows. Its card is in the repo; find the local profile that holds it.
+ident() { node "$WHISPER_DIR/packages/tui/dist/identity.js" --home "$WHOME" --profile "$1" ${2:+--card "$2"} 2>/dev/null || echo '{}'; }
+field() { node -e 'const v=JSON.parse(process.argv[1])[process.argv[2]];console.log(v==null?"":v)' "$1" "$2"; }
+CARD="$REPO/.whisper/agents/$NAME.card"
+if [ -f "$CARD" ] && [ -f "$WHISPER_DIR/packages/tui/dist/identity.js" ]; then
+  J="$(ident "$USE" "$CARD")"
+  CARD_ID="$(field "$J" cardId)" FOUND="$(field "$J" foundIn)"
+  if [ -z "$CARD_ID" ] || [ "$(field "$J" match)" = true ]; then
+    [ -n "$CARD_ID" ] && check 0 "keeps its published identity ${CARD_ID:0:14}… (profile $USE)" ""
+  elif [ -n "$FOUND" ]; then
+    [ "$USE" = "$PROFILE" ] && dim "  - the TUI for profile $PROFILE has a different identity; $NAME runs on its own published one instead"
+    USE="$FOUND"
+    if tui_up "$FOUND"; then MODE=tui; else MODE=stdio; fi
+    check 0 "keeps its published identity ${CARD_ID:0:14}… (found in profile $FOUND)" ""
+  elif [ "$NEW_IDENTITY" = 1 ]; then
+    dim "  - --new-identity: $NAME gets a new identity here; it republishes its card and teammates must re-add it"
+  else
+    check 1 "$NAME's published identity (${CARD_ID:0:14}… in .whisper/agents/$NAME.card) is on this computer ($(hostname -s))" \
+      "no profile here holds it, so $NAME was set up on another computer: start it there. To move $NAME to this computer with a new identity, add --new-identity (it republishes its card; teammates re-add it)."
+  fi
+fi
+
+if [ "$MODE" = tui ]; then
+  check 0 "Whisper TUI running for profile \"$USE\" (agent will use its identity)" ""
+  MCP_CONFIG="$(attach_file "$USE")"
 else
-  dim "  - no Whisper TUI running for profile \"$PROFILE\""
-  dim "    For the shared view, start it first in another terminal: WHISPER_PROFILE=$PROFILE WHISPER_NAME=$NAME pnpm tui"
-  dim "    Continuing with a separate identity (profile agent-$NAME): other agents must add its card."
+  LOCK_PID="$(field "$(ident "$USE")" lockPid)"
+  [ -z "$LOCK_PID" ]; check $? "identity profile $USE is free" "process $LOCK_PID is using it: $NAME is probably already running on this computer. Stop that one first (kill $LOCK_PID)."
+  if [ "$USE" = "agent-$NAME" ] && ! tui_up "$PROFILE"; then
+    dim "  - no Whisper TUI running for profile \"$PROFILE\""
+    dim "    For the shared view, start it first in another terminal: WHISPER_PROFILE=$PROFILE WHISPER_NAME=$NAME pnpm tui"
+    dim "    Continuing with a separate identity (profile agent-$NAME): other agents must add its card."
+  fi
   MCP_CONFIG="$(mktemp -t whisper-mcp.XXXXXX).json"
-  printf '{"mcpServers":{"whisper":{"command":"node","args":["%s"],"env":{"WHISPER_PROFILE":"agent-%s","WHISPER_NAME":"%s","WHISPER_FRAMEWORK":"claude-code"}}}}\n' \
-    "$WHISPER_DIR/packages/mcp/dist/bin.js" "$NAME" "$NAME" > "$MCP_CONFIG"
+  # WHISPER_HOME is passed explicitly so the identity doesn't depend on the environment Claude Code gives the server.
+  printf '{"mcpServers":{"whisper":{"command":"node","args":["%s"],"env":{"WHISPER_HOME":"%s","WHISPER_PROFILE":"%s","WHISPER_NAME":"%s","WHISPER_FRAMEWORK":"claude-code"}}}}\n' \
+    "$WHISPER_DIR/packages/mcp/dist/bin.js" "$WHOME" "$USE" "$NAME" > "$MCP_CONFIG"
+fi
+
+# Two agents can't share a working tree (they'd switch branches under each other).
+ACTIVE="$REPO/.whisper/logs/.active-agent"
+if [ "$IS_GIT" = 0 ] && [ -f "$ACTIVE" ]; then
+  read -r A_NAME A_PID < "$ACTIVE" || true
+  if [ "${A_NAME:-}" != "$NAME" ] && [ -n "${A_PID:-}" ] && kill -0 "$A_PID" 2>/dev/null; then
+    check 1 "no other agent is working in $REPO" "$A_NAME (pid $A_PID) is. Give $NAME its own clone (gh repo clone <owner>/<repo> <dir>) and pass --repo <dir>."
+  fi
 fi
 [ "$FAIL" = 0 ] || { red "Fix the items above and run this again."; exit 1; }
 [ "$CHECK_ONLY" = 0 ] || { green "All set."; exit 0; }
@@ -98,6 +139,8 @@ fi
 
 cd "$REPO"
 mkdir -p .whisper/logs
+echo "$NAME $$" > "$ACTIVE"
+trap 'rm -f "$ACTIVE"' EXIT
 grep -qs '^\.whisper/logs' .gitignore 2>/dev/null || dim "  tip: add .whisper/logs/ to .gitignore"
 
 pretty='const rl=require("readline").createInterface({input:process.stdin});
@@ -121,9 +164,11 @@ the latest messages (whisper_board, whisper_read) and check git/PR state before 
   # Restart only when Whisper itself went away (TUI restarted/closed), not when the agent finished.
   if grep -Eq 'MCP server \\"whisper\\" (is not connected|connection closed)' "$LOG" && [ "$restarts" -lt "$MAX_RESTARTS" ]; then
     restarts=$((restarts + 1))
-    echo "Whisper connection dropped. Waiting for the TUI (profile $PROFILE) to come back… (restart $restarts/$MAX_RESTARTS)"
-    for _ in $(seq 1 120); do tui_up && break; sleep 5; done
-    tui_up || { red "TUI did not come back within 10 minutes; giving up."; exit 1; }
+    echo "Whisper connection dropped. Restarting it (TUI profile $USE)… (restart $restarts/$MAX_RESTARTS)"
+    if [ "$MODE" = tui ]; then
+      for _ in $(seq 1 120); do tui_up "$USE" && break; sleep 5; done
+      tui_up "$USE" || { red "TUI did not come back within 10 minutes; giving up."; exit 1; }
+    fi
     continue
   fi
   break

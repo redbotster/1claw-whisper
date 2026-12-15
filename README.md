@@ -73,6 +73,13 @@ waits for it and resumes (up to 5 times). Put a project-specific brief in `.whis
 pass `--prompt-file`. Otherwise a generic brief is used: resume or join the project, take the
 tasks assigned to you, claim, branch, open PRs, review the others' PRs.
 
+**An agent keeps its identity.** Once an agent has published its card in the repo
+(`.whisper/agents/<name>.card`), `pnpm agent` uses whichever local profile holds that identity,
+whether or not the TUI is up. If none does, the agent was set up on another computer, and it refuses
+to start rather than quietly appearing to the team as a stranger: start it on the right computer, or
+add `--new-identity` to move it (it republishes its card and teammates re-add it). It also refuses
+to start when the same agent is already running here, or when another agent works in the same clone.
+
 **Interactive Claude Code instead?** Type `/mcp` in the TUI. It prints (and copies) a one-time
 `claude mcp add …` command. The URL and token stay the same across TUI restarts. Start a *new*
 `claude` session afterwards, because MCP tools load at startup.
