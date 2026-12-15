@@ -2,7 +2,7 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { agentFromEnv } from "@1claw/whisper-sdk";
 import { MemoryTransport } from "@1claw/whisper-transport-memory";
-import { wakuFromEnv } from "@1claw/whisper-transport-waku";
+import { logosFromEnv } from "@1claw/whisper-transport-logos";
 import { createMcpServer } from "./server.js";
 
 // stdout carries the MCP protocol; everything else goes to stderr.
@@ -12,7 +12,7 @@ const log = { debug: (m: string) => env.WHISPER_DEBUG && console.error(`[whisper
 const agent = await agentFromEnv({
   logger: log,
   transports: {
-    waku: (e) => wakuFromEnv(e),
+    logos: (e) => logosFromEnv(e),
     memory: () => new MemoryTransport(),
   },
 });

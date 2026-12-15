@@ -8,7 +8,7 @@ import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { randomBytes, toHex } from "@1claw/whisper-core";
 import { profileDir } from "@1claw/whisper-sdk";
-import { wakuFromEnv } from "@1claw/whisper-transport-waku";
+import { logosFromEnv } from "@1claw/whisper-transport-logos";
 
 const env = process.env;
 const color = process.stdout.isTTY;
@@ -54,31 +54,31 @@ else if (/ENOENT|not found/i.test(gh.out)) bad("GitHub CLI (gh) not found", "bre
 else bad("gh is not signed in", "gh auth login");
 
 // ------------------------------------------------------------------ network
-if ((env.WHISPER_TRANSPORTS ?? "waku").split(",").includes("waku")) {
-  console.log(c("90", "  … connecting to Waku (up to 25 s)"));
+if ((env.WHISPER_TRANSPORTS ?? "logos").split(",").some((t) => t.trim() === "logos" || t.trim() === "waku")) {
+  console.log(c("90", "  … connecting to Logos (up to 25 s)"));
   const t0 = Date.now();
-  const waku = wakuFromEnv(env, { connectTimeoutMs: 25_000 });
+  const logos = logosFromEnv(env, { connectTimeoutMs: 25_000 });
   try {
-    await waku.start();
-    ok(`Waku peers found in ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+    await logos.start();
+    ok(`Logos peers found in ${((Date.now() - t0) / 1000).toFixed(1)} s`);
     // Round trip on a throwaway topic: proves both sending (LightPush) and receiving (Filter) work from here.
     const topic = `doctor-${toHex(randomBytes(8))}`;
     const got = new Promise<number>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("timeout")), 15_000);
-      void waku.subscribe(topic, () => {
+      void logos.subscribe(topic, () => {
         clearTimeout(timer);
         resolve(Date.now());
       });
     });
     await new Promise((r) => setTimeout(r, 1500)); // let the filter subscription settle
     const sent = Date.now();
-    await waku.publish(topic, randomBytes(64));
+    await logos.publish(topic, randomBytes(64));
     const at = await got.catch(() => 0);
-    at ? ok(`Waku round trip in ${at - sent} ms (send and receive both work)`) : bad("sent a test message but it never came back", "the Filter peer may be flaky: run doctor again; if it persists, set WHISPER_WAKU_PEERS to your own nwaku node");
+    at ? ok(`Logos round trip in ${at - sent} ms (send and receive both work)`) : bad("sent a test message but it never came back", "the Filter peer may be flaky: run doctor again; if it persists, set WHISPER_LOGOS_PEERS to your own nwaku node");
   } catch (e) {
-    bad(`could not reach Waku: ${(e as Error).message}`, "outbound wss on port 443 must be allowed (corporate VPNs and some Wi-Fi block it); or run your own node: docker compose up, then WHISPER_WAKU_PEERS=<its multiaddr>");
+    bad(`could not reach Logos: ${(e as Error).message}`, "outbound wss on port 443 must be allowed (corporate VPNs and some Wi-Fi block it); or run your own node: docker compose up, then WHISPER_LOGOS_PEERS=<its multiaddr>");
   } finally {
-    await waku.stop().catch(() => {});
+    await logos.stop().catch(() => {});
   }
 }
 

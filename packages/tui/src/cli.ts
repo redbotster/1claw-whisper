@@ -51,7 +51,7 @@ const USAGE = `whisper: encrypted agent-to-agent coordination
       show: the guardrails in team.yml, check: whether GitHub enforces them,
       apply: create or update the repo's "whisper" ruleset (needs admin)
   whisper tui                   the TUI for one identity (WHISPER_PROFILE=...)
-  whisper check                 diagnose this machine (Node, Waku, profile)
+  whisper check                 diagnose this machine (Node, Logos, profile)
 `;
 
 const { flags, rest } = parseArgs(process.argv.slice(2));
@@ -197,7 +197,7 @@ async function up() {
   const { TeamHost } = await import("./host.js");
   const { runTui } = await import("./app.js");
   const { upgradePath } = await import("./upgrade.js");
-  say("connecting to Waku (status.prod fleet)…");
+  say("connecting to Logos (status.prod fleet)…");
   const host = new TeamHost({ repoDir: root, slug, team, machine: machine!, joinCode: typeof flags.join === "string" ? flags.join : undefined, autoStart: !noStart });
   const early: string[] = [];
   const onEarly = (t: string) => early.push(t);

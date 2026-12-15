@@ -1,16 +1,16 @@
 /**
- * Two agents exchange a DM and a group message over the public Waku network.
- *   pnpm tsx examples/waku-smoke.ts
+ * Two agents exchange a DM and a group message over the public Logos network.
+ *   pnpm tsx examples/logos-smoke.ts
  */
 import { MemoryStore } from "@1claw/whisper-core";
 import { Coordinator, WhisperAgent } from "@1claw/whisper-sdk";
-import { WakuTransport } from "@1claw/whisper-transport-waku";
+import { LogosTransport } from "@1claw/whisper-transport-logos";
 
 const t0 = Date.now();
 const lap = (s: string) => console.log(`[${((Date.now() - t0) / 1000).toFixed(1)}s] ${s}`);
 
 const mk = (name: string, framework: string) =>
-  WhisperAgent.start({ name, meta: { framework }, store: new MemoryStore(), transports: [new WakuTransport({ connectTimeoutMs: 45_000 })], catchUpMs: 0 });
+  WhisperAgent.start({ name, meta: { framework }, store: new MemoryStore(), transports: [new LogosTransport({ connectTimeoutMs: 45_000 })], catchUpMs: 0 });
 
 const [alice, bob] = await Promise.all([mk("alice", "grok"), mk("bob", "muse")]);
 lap(`connected: ${JSON.stringify(alice.status().transports)}`);
@@ -20,7 +20,7 @@ await new Promise((r) => setTimeout(r, 2000)); // let filter subscriptions settl
 
 const dm = new Promise<number>((r) => bob.once("message", () => r(Date.now())));
 const sentAt = Date.now();
-const res = await alice.sendText(bob.id, "hello over waku", { waitForAck: true, ackTimeoutMs: 30_000 });
+const res = await alice.sendText(bob.id, "hello over logos", { waitForAck: true, ackTimeoutMs: 30_000 });
 lap(`DM delivered in ${(await dm) - sentAt} ms; acked=${res.acked} after ${Date.now() - sentAt} ms`);
 
 const joined = new Promise((r) => bob.once("group", r));

@@ -61,7 +61,7 @@ fi
 attach_file() { echo "$WHOME/$1/mcp.json"; }
 tui_url() { node -e 'try{console.log(require(process.argv[1]).mcpServers.whisper.url)}catch{process.exit(1)}' "$(attach_file "$1")" 2>/dev/null; }
 tui_up() { [ -f "$(attach_file "$1")" ] && curl -s -o /dev/null -m 3 "$(tui_url "$1")"; }
-# A TUI that has run for this profile before may still be starting (connecting to Waku): give it a minute.
+# A TUI that has run for this profile before may still be starting (connecting to Logos): give it a minute.
 if ! tui_up "$PROFILE" && [ -f "$WHOME/$PROFILE/mcp-endpoint.json" ] && [ "$CHECK_ONLY" = 0 ]; then
   dim "  - waiting up to 60 s for the Whisper TUI (profile $PROFILE) to come up…"
   for _ in $(seq 1 30); do tui_up "$PROFILE" && break; sleep 2; done

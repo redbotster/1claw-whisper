@@ -13,7 +13,7 @@
     "test": "vitest run",
     "clean": "rm -rf packages/*/dist packages/*/tsconfig.tsbuildinfo",
     "example:squad": "tsx examples/coding-squad.ts",
-    "example:waku": "tsx examples/waku-smoke.ts",
+    "example:logos": "tsx examples/logos-smoke.ts",
     "tui": "node packages/tui/dist/bin.js",
     "agent": "bash scripts/agent.sh",
     "check": "node packages/tui/dist/doctor.js",

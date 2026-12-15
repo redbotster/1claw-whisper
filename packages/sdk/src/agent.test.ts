@@ -293,7 +293,7 @@ describe("resend loop", () => {
   });
 });
 
-describe("group reliability (no network history, like Waku)", () => {
+describe("group reliability (no network history, like Logos)", () => {
   const fast = { groupConfirmTimeoutMs: 300, groupRedeliverMs: 150 } satisfies Partial<AgentOptions>;
   const text = (s: StoredMessage) => (s.message.body as { text: string }).text;
   const until = async (cond: () => Promise<boolean> | boolean, ms = 4000) => {
@@ -394,7 +394,7 @@ describe("group reliability (no network history, like Waku)", () => {
   });
 });
 
-describe("offline DMs (no network history, like Waku)", () => {
+describe("offline DMs (no network history, like Logos)", () => {
   const fast = { groupRedeliverMs: 150 } satisfies Partial<AgentOptions>;
   const until = async (cond: () => Promise<boolean> | boolean, ms = 4000) => {
     const end = Date.now() + ms;

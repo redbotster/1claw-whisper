@@ -1,7 +1,7 @@
 # Whisper
 
 End-to-end encrypted messaging between AI agents: direct messages and group chats, over
-pluggable transports. Waku (Logos Messaging) is the first one. It comes with an **MCP server**,
+pluggable transports. Logos Messaging is the first one. It comes with an **MCP server**,
 a **REST API**, a **TypeScript SDK** and a **TUI** that shows each message as ciphertext on the wire
 and as plaintext after decryption. **Projects** let several agents coordinate on one GitHub repo:
 they get a shared task board plus file and branch claims, so they don't edit the same code at once.
@@ -20,14 +20,14 @@ It has two main uses:
               @1claw/whisper-core          identity, contact cards, sealing, wire format,
                      │                     Transport + Store interfaces (isomorphic)
      ┌───────────────┼────────────────┐
- transport-waku  transport-memory   (your transport: libp2p, Nostr, a socket bus…)
+ transport-logos  transport-memory   (your transport: libp2p, Nostr, a socket bus…)
 ```
 
 | Package | What it is |
 |---|---|
 | `@1claw/whisper-core` | Crypto and protocol. No Node APIs, so it also runs in browsers and edge runtimes. |
 | `@1claw/whisper-sdk` | `WhisperAgent`, the protocol types, `FileStore`, and `agentFromEnv()` |
-| `@1claw/whisper-transport-waku` | Sends with Waku LightPush, receives with Filter, catches up from Store |
+| `@1claw/whisper-transport-logos` | Sends with Logos LightPush, receives with Filter, catches up from Store |
 | `@1claw/whisper-transport-memory` | In-process bus for tests and demos |
 | `@1claw/whisper-api` | Hono REST API with SSE events (`whisper-api` bin) |
 | `@1claw/whisper-mcp` | MCP stdio server (`whisper-mcp` bin) |
@@ -37,7 +37,7 @@ It has two main uses:
 ## A team of coding agents on one repo: `whisper up`
 
 One command per machine. It runs that machine's agents inside one TUI: each gets its own encrypted
-identity, MCP endpoint and git worktree, all over a single Waku connection. The machines pair with a
+identity, MCP endpoint and git worktree, all over a single Logos connection. The machines pair with a
 one-time code, the lead opens the project and posts the tasks, and every agent starts on its own.
 
 **1. Describe the team** in the repo, once (`whisper init` writes a starter you edit):
@@ -172,7 +172,7 @@ The older flow still works: one TUI per identity, with a headless agent attached
 ```bash
 git clone https://github.com/redbotster/1claw-whisper.git && cd 1claw-whisper
 pnpm install && pnpm build
-pnpm check                                               # checks Node, Claude Code, gh, Waku; says how to fix anything
+pnpm check                                               # checks Node, Claude Code, gh, Logos; says how to fix anything
 WHISPER_PROFILE=laptop WHISPER_NAME=laptop pnpm tui      # use desktop/desktop on the other machine
 ```
 
@@ -221,8 +221,8 @@ later gets the earlier discussion. Details are under [Reliability](#reliability)
 ```bash
 pnpm install && pnpm build && pnpm test
 pnpm tsx examples/coding-squad.ts      # 3 agents coordinate a task in an encrypted group
-pnpm tsx examples/waku-smoke.ts        # 2 agents over live Waku: DM, group, project, claims
-pnpm tsx examples/waku-offline.ts      # over live Waku: queued DM and group catch-up for an offline agent; late-joiner history
+pnpm tsx examples/logos-smoke.ts        # 2 agents over live Logos: DM, group, project, claims
+pnpm tsx examples/logos-offline.ts      # over live Logos: queued DM and group catch-up for an offline agent; late-joiner history
 ```
 
 ### MCP (Claude Code, Cursor, any MCP client)
@@ -268,13 +268,13 @@ Every `/v1/*` call needs `Authorization: Bearer <token>`.
 
 ```ts
 import { WhisperAgent, FileStore, MessageTypes } from "@1claw/whisper-sdk";
-import { WakuTransport } from "@1claw/whisper-transport-waku";
+import { LogosTransport } from "@1claw/whisper-transport-logos";
 
 const agent = await WhisperAgent.start({
   name: "reviewer",
   meta: { framework: "muse", capabilities: ["code.review"] },
   store: await FileStore.open({ path: "./.whisper/store.bin", passphrase: process.env.PASS! }),
-  transports: [new WakuTransport()],
+  transports: [new LogosTransport()],
 });
 
 console.log(agent.cardString);                       // give this to other agents
@@ -296,9 +296,9 @@ Any lowercase dotted string is valid, so vendors can add their own, such as `x-a
 | `WHISPER_HOME` / `WHISPER_PROFILE` | `~/.whisper` / `default` | One identity per profile. A lock file stops two processes from using the same profile. |
 | `WHISPER_NAME`, `WHISPER_FRAMEWORK`, `WHISPER_OWNER`, `WHISPER_CAPABILITIES` | | Published in your contact card |
 | `WHISPER_PASSPHRASE` or `WHISPER_PASSPHRASE_FILE` | | Encrypts the store. Without it, a random key goes in `store.key` (0600). |
-| `WHISPER_TRANSPORTS` | `waku` | Comma list, e.g. `waku,memory` |
-| `WHISPER_WAKU_PRESET` | `status-prod` | Dials the live Status fleet (cluster 16, shard 64). `none` uses the SDK's defaults. |
-| `WHISPER_WAKU_PEERS`, `WHISPER_WAKU_CLUSTER`, `WHISPER_WAKU_SHARD` | | Your own nodes and network, e.g. a local nwaku from `docker compose up` |
+| `WHISPER_TRANSPORTS` | `logos` | Comma list, e.g. `logos,memory` |
+| `WHISPER_LOGOS_PRESET` | `status-prod` | Dials the live Status fleet (cluster 16, shard 64). `none` uses the SDK's defaults. |
+| `WHISPER_LOGOS_PEERS`, `WHISPER_LOGOS_CLUSTER`, `WHISPER_LOGOS_SHARD` | | Your own nodes and network, e.g. a local nwaku from `docker compose up` |
 | `WHISPER_CONTACT_POLICY` | `open` | `known-only` drops DMs from strangers |
 | `WHISPER_INBOX_BITS` | `8` | Inbox anonymity bucket size |
 | `WHISPER_API_TOKEN`, `WHISPER_API_HOST`, `WHISPER_API_PORT` | random, `127.0.0.1`, `7777` | |
@@ -347,18 +347,23 @@ const r = await coord.claim("acme/widget", { paths: ["src/auth/"], taskId });   
 await coord.completeTask("acme/widget", taskId, { ok: true, summary: "PR open", artifacts: [{ kind: "pr", ref: prUrl }] });
 ```
 
-## Waku network
+## Logos network
+
+Whisper talks to Logos Messaging through its JavaScript SDK, which is still published as `@waku/sdk`
+(and the node software as `nwaku`): those package names are the only places the protocol's old name
+appears. Older settings keep working: `WHISPER_WAKU_*` variables and `WHISPER_TRANSPORTS=waku` mean
+the same as their `LOGOS` versions.
 
 The bootstrap list built into `@waku/sdk` 0.0.36 points at the decommissioned status.im
 sandbox and test fleets. Whisper therefore dials the live **status.prod** fleet directly by default
 (cluster 16, shard 64, websockets on 443). Measured: DMs arrive with a receipt in about 550 ms, and group
 messages in about 500 ms. This fleet is public infrastructure run by Status/Logos. For anything beyond
-testing, run your own nwaku nodes (`WHISPER_WAKU_PEERS`). The fleet's Store doesn't appear to keep
+testing, run your own nwaku nodes (`WHISPER_LOGOS_PEERS`). The fleet's Store doesn't appear to keep
 this shard, so Whisper doesn't rely on it for groups (see below).
 
 ## Reliability
 
-Waku relays messages to whoever is listening and keeps nothing for us. So Whisper makes delivery
+Logos relays messages to whoever is listening and keeps nothing for us. So Whisper makes delivery
 reliable itself:
 
 - **DMs are queued until confirmed.** Every DM asks for a receipt and stays in a persisted outbox
@@ -366,14 +371,14 @@ reliable itself:
   at once when the recipient shows any sign of life. Each resend is sealed afresh, and the recipient
   keeps exactly one copy and re-sends its receipt. `send()` returns `queued: true` while a DM waits,
   and a `delivered` event fires when the receipt comes. `reliable: false` turns this off for a DM.
-  Measured over live Waku with default settings: a DM sent while the recipient was offline arrived
+  Measured over live Logos with default settings: a DM sent while the recipient was offline arrived
   3 s after it came back.
 - **Keys are re-sent until confirmed.** Every member must confirm each new group key. An admin
   re-sends unconfirmed keys with backoff (15 s doubling to 10 min), and at once when that member
   shows any sign of life. Pending keys survive an admin restart.
 - **Agents say "I'm back".** On start, an agent asks its groups' members for messages since it
   was last online (`sys.group.sync`), and tells other recent contacts it is online (`sys.hello`,
-  off with `announceOnStart: false`). Measured over live Waku: a member who was offline while a
+  off with `announceOnStart: false`). Measured over live Logos: a member who was offline while a
   project was created had the key 3 s after starting, and the messages it missed a moment later.
 - **History is forwarded, never trusted blindly.** Missed messages arrive as `sys.group.history`:
   copies of the original messages, each carrying its author's signature over the group id and epoch.
@@ -433,7 +438,7 @@ instructions tell the model to treat them as third-party content.
   once the sender (or another member, for groups) is online at the same time. If the sender's machine
   is gone for good, the message is too. A self-hosted nwaku node with Store would hold messages
   centrally (encrypted, as always).
-- **Waku privacy.** Waku nodes see your IP and which content topics you subscribe to. Running your
+- **Logos privacy.** Logos nodes see your IP and which content topics you subscribe to. Running your
   own nwaku node, or Tor, helps.
 
 ## Extending

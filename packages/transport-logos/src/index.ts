@@ -13,7 +13,7 @@ import { contentTopic, WhisperError, type EnvelopeHandler, type HistoryQuery, ty
  * (status.im "sandbox"/"test" fleets) has been decommissioned, so we dial
  * live fleet nodes directly.
  */
-export const WAKU_PRESETS = {
+export const LOGOS_PRESETS = {
   /** Status production fleet: cluster 16, static sharding. Public infrastructure run by Status/Logos. */
   "status-prod": {
     clusterId: 16,
@@ -23,33 +23,33 @@ export const WAKU_PRESETS = {
     ),
   },
 } as const;
-export type WakuPreset = keyof typeof WAKU_PRESETS;
+export type LogosPreset = keyof typeof LOGOS_PRESETS;
 
-export interface WakuTransportOptions {
+export interface LogosTransportOptions {
   /** Network preset. Default "status-prod". Explicit clusterId/shardId/peers override it. */
-  preset?: WakuPreset | "none";
+  preset?: LogosPreset | "none";
   clusterId?: number;
   /** Static shard to publish and subscribe on. */
   shardId?: number;
-  /** Passed through to `createLightNode`. Defaults to the public Waku network with default bootstrap. */
+  /** Passed through to `createLightNode`. Defaults to the public Logos network with default bootstrap. */
   node?: CreateNodeOptions;
   /** Multiaddrs to dial directly, e.g. a self-hosted nwaku node. Replaces the preset's peers. */
   peers?: string[];
   /** How long to wait for LightPush + Filter peers on start. Default 20s. */
   connectTimeoutMs?: number;
-  /** Map a Whisper topic name to a Waku content topic. Default: /whisper/1/<name>/proto */
+  /** Map a Whisper topic name to a Logos content topic. Default: /whisper/1/<name>/proto */
   toContentTopic?: (topic: string) => string;
   /** Use an existing node instead of creating one. The transport will not stop it. */
   existingNode?: LightNode;
 }
 
 /**
- * Waku (Logos Messaging) transport: LightPush to send, Filter to receive,
+ * Logos Messaging transport: LightPush to send, Filter to receive,
  * Store for offline catch-up. It carries only ciphertext; Whisper encrypts
- * everything before it gets here, and Waku's own encryption is not used.
+ * everything before it gets here, and Logos's own encryption is not used.
  */
-export class WakuTransport implements Transport {
-  readonly name = "waku";
+export class LogosTransport implements Transport {
+  readonly name = "logos";
   private node?: LightNode;
   private readonly owned: boolean;
   private readonly topicFn: (t: string) => string;
@@ -59,8 +59,8 @@ export class WakuTransport implements Transport {
   private readonly clusterId?: number;
   private readonly peers: string[];
 
-  constructor(private readonly opts: WakuTransportOptions = {}) {
-    const preset = opts.preset === "none" ? undefined : WAKU_PRESETS[opts.preset ?? "status-prod"];
+  constructor(private readonly opts: LogosTransportOptions = {}) {
+    const preset = opts.preset === "none" ? undefined : LOGOS_PRESETS[opts.preset ?? "status-prod"];
     this.clusterId = opts.clusterId ?? preset?.clusterId;
     this.shardId = opts.shardId ?? preset?.shardId;
     this.peers = opts.peers?.length ? opts.peers : [...(preset?.peers ?? [])];
@@ -69,7 +69,7 @@ export class WakuTransport implements Transport {
     this.owned = !opts.existingNode;
   }
 
-  get waku(): LightNode | undefined {
+  get lightNode(): LightNode | undefined {
     return this.node;
   }
 
@@ -95,7 +95,7 @@ export class WakuTransport implements Transport {
   }
 
   private requireNode(): LightNode {
-    if (!this.node) throw new WhisperError("TRANSPORT", "waku transport not started");
+    if (!this.node) throw new WhisperError("TRANSPORT", "logos transport not started");
     return this.node;
   }
 
@@ -105,7 +105,7 @@ export class WakuTransport implements Transport {
     const res = await node.lightPush.send(encoder, { payload, timestamp: new Date() }, { autoRetry: true });
     if (!res.successes?.length) {
       const why = res.failures?.map((f) => String(f.error)).join(", ") || "no peers";
-      throw new WhisperError("TRANSPORT", `waku lightpush failed: ${why}`);
+      throw new WhisperError("TRANSPORT", `logos lightpush failed: ${why}`);
     }
   }
 
@@ -127,7 +127,7 @@ export class WakuTransport implements Transport {
       if (!ok) {
         this.handlers.delete(topic);
         this.decoders.delete(topic);
-        throw new WhisperError("TRANSPORT", `waku filter subscribe failed for ${topic}`);
+        throw new WhisperError("TRANSPORT", `logos filter subscribe failed for ${topic}`);
       }
     }
     set.add(handler);
@@ -163,16 +163,18 @@ export class WakuTransport implements Transport {
 }
 
 /**
- * Builds a transport from WHISPER_WAKU_PRESET ("status-prod" | "none"),
- * WHISPER_WAKU_PEERS (comma multiaddrs), WHISPER_WAKU_CLUSTER and WHISPER_WAKU_SHARD.
+ * Builds a transport from WHISPER_LOGOS_PRESET ("status-prod" | "none"),
+ * WHISPER_LOGOS_PEERS (comma multiaddrs), WHISPER_LOGOS_CLUSTER and WHISPER_LOGOS_SHARD.
+ * The older WHISPER_WAKU_* names still work.
  */
-export function wakuFromEnv(env: Record<string, string | undefined> = process.env, extra: WakuTransportOptions = {}): WakuTransport {
+export function logosFromEnv(env: Record<string, string | undefined> = process.env, extra: LogosTransportOptions = {}): LogosTransport {
   const num = (v?: string) => (v === undefined || v === "" ? undefined : Number(v));
-  return new WakuTransport({
-    preset: (env.WHISPER_WAKU_PRESET as WakuPreset | "none" | undefined) ?? "status-prod",
-    peers: env.WHISPER_WAKU_PEERS?.split(",").map((s) => s.trim()).filter(Boolean),
-    clusterId: num(env.WHISPER_WAKU_CLUSTER),
-    shardId: num(env.WHISPER_WAKU_SHARD),
+  const get = (k: string) => env[`WHISPER_LOGOS_${k}`] ?? env[`WHISPER_WAKU_${k}`];
+  return new LogosTransport({
+    preset: (get("PRESET") as LogosPreset | "none" | undefined) ?? "status-prod",
+    peers: get("PEERS")?.split(",").map((s) => s.trim()).filter(Boolean),
+    clusterId: num(get("CLUSTER")),
+    shardId: num(get("SHARD")),
     connectTimeoutMs: 60_000,
     ...extra,
   });

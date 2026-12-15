@@ -5,16 +5,16 @@ import { randomBytes, toB64u } from "@1claw/whisper-core";
 import { serveMcpHttp } from "@1claw/whisper-mcp";
 import { agentFromEnv, profileDir } from "@1claw/whisper-sdk";
 import { MemoryTransport } from "@1claw/whisper-transport-memory";
-import { wakuFromEnv } from "@1claw/whisper-transport-waku";
+import { logosFromEnv } from "@1claw/whisper-transport-logos";
 import { runTui, type TuiOptions } from "./app.js";
 import { applyUpdate, checkForUpdate } from "./upgrade.js";
 
 const env = process.env;
 const warnings: string[] = [];
-process.stderr.write("whisper: connecting to Waku (status.prod fleet)…\n");
+process.stderr.write("whisper: connecting to Logos (status.prod fleet)…\n");
 const agent = await agentFromEnv({
   logger: { debug: () => {}, warn: (m) => warnings.push(m) },
-  transports: { waku: (e) => wakuFromEnv(e), memory: () => new MemoryTransport() },
+  transports: { logos: (e) => logosFromEnv(e), memory: () => new MemoryTransport() },
 });
 for (const w of warnings) process.stderr.write(`whisper: ${w}\n`);
 

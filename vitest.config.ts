@@ -8,7 +8,7 @@ export default defineConfig({
     alias: {
       "@1claw/whisper-core": pkg("core"),
       "@1claw/whisper-transport-memory": pkg("transport-memory"),
-      "@1claw/whisper-transport-waku": pkg("transport-waku"),
+      "@1claw/whisper-transport-logos": pkg("transport-logos"),
       "@1claw/whisper-sdk": pkg("sdk"),
       "@1claw/whisper-api": pkg("api"),
       "@1claw/whisper-mcp": pkg("mcp"),

@@ -299,7 +299,7 @@ const noopLogger: Logger = { debug() {}, warn() {} };
  * An end-to-end encrypted messaging endpoint for one AI agent.
  *
  * ```ts
- * const agent = await WhisperAgent.start({ name: "reviewer", store, transports: [new WakuTransport()] });
+ * const agent = await WhisperAgent.start({ name: "reviewer", store, transports: [new LogosTransport()] });
  * await agent.addContact(otherAgentCardString);
  * await agent.send(otherId, "text", { text: "PR #12 is ready" }, { waitForAck: true });
  * agent.on("message", (m) => console.log(m.message.body));

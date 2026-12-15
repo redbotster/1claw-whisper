@@ -13,7 +13,7 @@ import {
 } from "@1claw/whisper-sdk";
 import { agentFiles, claudeSettings, ensureSigningKey, guardStateFor, registerSigningKey, setupWorktreeGit, signingWorks, withQueue, writeJsonAtomic, type AgentFiles } from "./guardrails.js";
 import type { GuardState } from "./guard.js";
-import { wakuFromEnv } from "@1claw/whisper-transport-waku";
+import { logosFromEnv } from "@1claw/whisper-transport-logos";
 import { serveStableMcp, type StableEndpoint } from "./endpoint.js";
 
 const run = promisify(execFile);
@@ -68,7 +68,7 @@ export interface HostOptions {
   team: TeamSpec;
   machine: string;
   env?: Record<string, string | undefined>;
-  /** The shared network transport. Default: Waku from the environment. */
+  /** The shared network transport. Default: Logos from the environment. */
   transport?: () => Transport;
   /** Pair with the lead's machine using its invite code. */
   joinCode?: string;
@@ -151,12 +151,12 @@ export class TeamHost extends Emitter<HostEvents> {
 
   async start(): Promise<void> {
     const env = { ...process.env, ...this.o.env };
-    const inner = this.o.transport?.() ?? wakuFromEnv(env);
+    const inner = this.o.transport?.() ?? logosFromEnv(env);
     this.hub = new TransportHub(inner);
     const home = env.WHISPER_HOME ?? join(homedir(), ".whisper");
     this.home = home;
     if (this.o.worktrees !== false) await this.prepareGit();
-    const logger = (name: string) => ({ debug: () => {}, warn: (m: string) => (/^waku: (history|backfill)|WHISPER_PASSPHRASE/.test(m) ? undefined : this.log(`${name}: ${m}`, "warn")) });
+    const logger = (name: string) => ({ debug: () => {}, warn: (m: string) => (/^(logos|waku): (history|backfill)|WHISPER_PASSPHRASE/.test(m) ? undefined : this.log(`${name}: ${m}`, "warn")) });
     const opName = operatorName(this.o.machine);
     this.operator = await agentFromEnv({
       env: { ...env, WHISPER_HOME: home, WHISPER_PROFILE: this.profileOf("operator"), WHISPER_NAME: opName, WHISPER_FRAMEWORK: "human", WHISPER_TRANSPORTS: "hub" },

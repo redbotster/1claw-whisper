@@ -1,13 +1,13 @@
 /**
  * A transport moves opaque, already-encrypted bytes between agents on named
  * topics. It never sees plaintext or keys, so any pub/sub network can be
- * one: Waku today; libp2p gossipsub, Nostr relays or a local socket bus
+ * one: Logos today; libp2p gossipsub, Nostr relays or a local socket bus
  * later. Agents can run several transports at once for redundancy.
  */
 export interface InboundEnvelope {
   topic: string;
   payload: Uint8Array;
-  /** Transport-native id (such as a Waku message hash), used to drop duplicates. */
+  /** Transport-native id (such as a Logos message hash), used to drop duplicates. */
   transportId?: string;
   receivedAt: number;
   /** Set when the envelope came from a history or store query rather than live delivery. */
@@ -24,7 +24,7 @@ export interface HistoryQuery {
 }
 
 export interface Transport {
-  /** Unique short name, e.g. "waku" or "memory". */
+  /** Unique short name, e.g. "logos" or "memory". */
   readonly name: string;
   start(): Promise<void>;
   stop(): Promise<void>;

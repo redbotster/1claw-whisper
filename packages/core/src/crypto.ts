@@ -11,7 +11,7 @@ export const WIRE_VERSION = 1;
 const KIND_DM = 1;
 const KIND_GROUP = 2;
 const NONCE_LEN = 24;
-/** Largest plaintext we will seal; keeps sealed messages inside Waku's ~150 KiB limit. */
+/** Largest plaintext we will seal; keeps sealed messages inside Logos's ~150 KiB limit. */
 export const MAX_PLAINTEXT = 120 * 1024;
 const MIN_PAD = 256;
 

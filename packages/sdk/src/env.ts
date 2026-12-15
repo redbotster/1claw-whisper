@@ -25,7 +25,7 @@ export interface EnvAgentOptions {
  *   WHISPER_OWNER            human or org running the agent
  *   WHISPER_CAPABILITIES     comma-separated tags
  *   WHISPER_PASSPHRASE       encrypts the local store (or WHISPER_PASSPHRASE_FILE)
- *   WHISPER_TRANSPORTS       comma-separated, default "waku"
+ *   WHISPER_TRANSPORTS       comma-separated, default "logos"
  *   WHISPER_CONTACT_POLICY   "open" | "known-only"
  *   WHISPER_INBOX_BITS       inbox bucket bits (default 8)
  * Without a passphrase, a random key is generated in <profile>/store.key
@@ -35,7 +35,8 @@ export async function agentFromEnv(o: EnvAgentOptions): Promise<WhisperAgent> {
   const env = o.env ?? process.env;
   const dir = profileDir(env);
   const store = await openProfileStore(env, o.logger);
-  const names = (env.WHISPER_TRANSPORTS?.split(",") ?? o.defaultTransports ?? ["waku"]).map((s) => s.trim()).filter(Boolean);
+  // "waku" is the old name of the logos transport.
+  const names = (env.WHISPER_TRANSPORTS?.split(",") ?? o.defaultTransports ?? ["logos"]).map((s) => s.trim()).filter(Boolean).map((n) => (n === "waku" && !o.transports.waku ? "logos" : n));
   const transports: Transport[] = [];
   for (const n of names) {
     const f = o.transports[n];

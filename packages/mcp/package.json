@@ -22,7 +22,7 @@
     "@1claw/whisper-core": "workspace:*",
     "@1claw/whisper-sdk": "workspace:*",
     "@1claw/whisper-transport-memory": "workspace:*",
-    "@1claw/whisper-transport-waku": "workspace:*",
+    "@1claw/whisper-transport-logos": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "zod": "^4.6.7"
   },

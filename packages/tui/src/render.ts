@@ -237,7 +237,7 @@ export function renderFrame(st: FrameState, cols: number, rows: number, ansi = t
   const plainLeft = st.leftMode === "plain";
   // Messages view with the left pane decrypted: put the ciphertext on the right, so both stay visible.
   const swapped = plainLeft && st.view === "split";
-  const wireTitle: Line = [[" ON THE WIRE ", "bold"], ["what Waku nodes relay: ciphertext only", "gray"]];
+  const wireTitle: Line = [[" ON THE WIRE ", "bold"], ["what Logos nodes relay: ciphertext only", "gray"]];
   const plainTitle: Line = [[" DECRYPTED ", "bold"], ["what only the agents in the conversation see", "gray"]];
   const leftTitle: Line = plainLeft ? [...plainTitle, ["  (Ctrl-E: ciphertext)", "gray"]] : [...wireTitle, ["  (Ctrl-E: decrypted)", "gray"]];
   const rightTitle: Line =

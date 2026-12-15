@@ -1,4 +1,4 @@
-// Live check of `whisper up` over the real Waku network: two "machines" (two hosts, two Waku nodes)
+// Live check of `whisper up` over the real Logos network: two "machines" (two hosts, two Logos nodes)
 // pair by invite code, the lead opens the project with team + tasks, and every agent starts.
 // The coding agent is a stand-in that reads its MCP config, so no Claude Code is needed.
 import { execFileSync } from "node:child_process";

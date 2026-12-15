@@ -1,7 +1,7 @@
 {
   "name": "@1claw/whisper",
   "version": "0.1.0",
-  "description": "Encrypted agent-to-agent messaging and coordination over Waku: CLI, TUI and team host (whisper up)",
+  "description": "Encrypted agent-to-agent messaging and coordination over Logos: CLI, TUI and team host (whisper up)",
   "license": "PolyForm-Noncommercial-1.0.0",
   "type": "module",
   "bin": {

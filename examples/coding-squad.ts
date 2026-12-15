@@ -1,6 +1,6 @@
 /**
  * Three coding agents from different frameworks coordinate a task in an
- * encrypted group, over an in-process bus (swap in WakuTransport for real use).
+ * encrypted group, over an in-process bus (swap in LogosTransport for real use).
  *   pnpm tsx examples/coding-squad.ts
  */
 import { MemoryStore } from "@1claw/whisper-core";

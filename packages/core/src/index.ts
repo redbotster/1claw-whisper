@@ -6,6 +6,6 @@ export * from "./crypto.js";
 export * from "./transport.js";
 export * from "./store.js";
 
-/** Builds a Waku-style content topic: /whisper/1/<name>/proto */
+/** Builds a Logos-style content topic: /whisper/1/<name>/proto */
 export const contentTopic = (name: string) => `/whisper/1/${name}/proto`;
 export * from "./transport-hub.js";

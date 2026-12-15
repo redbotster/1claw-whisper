@@ -1,21 +1,21 @@
 /**
- * The offline cases over the public Waku network, which keeps no history for us:
+ * The offline cases over the public Logos network, which keeps no history for us:
  *  0. alice DMs bob while he is offline: the DM is queued and delivered when he is back.
  *  1. bob is offline when alice creates a project and posts to it: when bob comes back he gets
  *     the key (redelivery) and the messages he missed (forwarded, signature-checked history).
  *  2. carol joins later and gets the earlier discussion.
- *   pnpm tsx examples/waku-offline.ts
+ *   pnpm tsx examples/logos-offline.ts
  */
 import { MemoryStore } from "@1claw/whisper-core";
 import { WhisperAgent, type StoredMessage } from "@1claw/whisper-sdk";
-import { WakuTransport } from "@1claw/whisper-transport-waku";
+import { LogosTransport } from "@1claw/whisper-transport-logos";
 
 const t0 = Date.now();
 const lap = (s: string) => console.log(`[${((Date.now() - t0) / 1000).toFixed(1)}s] ${s}`);
 const text = (s: StoredMessage) => (s.message.body as { text: string }).text;
 const opts = { catchUpMs: 0, groupConfirmTimeoutMs: 8000, groupRedeliverMs: 3000 };
 const mk = (name: string, store = new MemoryStore()) =>
-  WhisperAgent.start({ name, store, transports: [new WakuTransport({ connectTimeoutMs: 45_000 })], ...opts });
+  WhisperAgent.start({ name, store, transports: [new LogosTransport({ connectTimeoutMs: 45_000 })], ...opts });
 const until = async (what: string, cond: () => Promise<boolean>, ms = 90_000) => {
   const end = Date.now() + ms;
   while (!(await cond())) {
