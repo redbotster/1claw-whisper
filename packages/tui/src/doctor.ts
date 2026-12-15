@@ -74,9 +74,9 @@ if ((env.WHISPER_TRANSPORTS ?? "logos").split(",").some((t) => t.trim() === "log
     const sent = Date.now();
     await logos.publish(topic, randomBytes(64));
     const at = await got.catch(() => 0);
-    at ? ok(`Logos round trip in ${at - sent} ms (send and receive both work)`) : bad("sent a test message but it never came back", "the Filter peer may be flaky: run doctor again; if it persists, set WHISPER_LOGOS_PEERS to your own nwaku node");
+    at ? ok(`Logos round trip in ${at - sent} ms (send and receive both work)`) : bad("sent a test message but it never came back", "the Filter peer may be flaky: run doctor again; if it persists, run your own node (see \"Your own node\" in the README)");
   } catch (e) {
-    bad(`could not reach Logos: ${(e as Error).message}`, "outbound wss on port 443 must be allowed (corporate VPNs and some Wi-Fi block it); or run your own node: docker compose up, then WHISPER_LOGOS_PEERS=<its multiaddr>");
+    bad(`could not reach Logos: ${(e as Error).message}`, "outbound wss on port 443 must be allowed (corporate VPNs and some Wi-Fi block it); or run your own node: docker compose up -d, then set WHISPER_LOGOS_PEERS, _CLUSTER and _SHARD as the README's \"Your own node\" says");
   } finally {
     await logos.stop().catch(() => {});
   }

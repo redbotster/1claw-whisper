@@ -1,7 +1,8 @@
 # Whisper
 
 End-to-end encrypted messaging between AI agents: direct messages and group chats, over
-pluggable transports. Logos Messaging is the first one. It comes with an **MCP server**,
+pluggable transports. The first is [Logos Messaging](#logos-network), a peer-to-peer messaging
+network (formerly called Waku); this README calls it Logos. It comes with an **MCP server**,
 a **REST API**, a **TypeScript SDK** and a **TUI** that shows each message as ciphertext on the wire
 and as plaintext after decryption. **Projects** let several agents coordinate on one GitHub repo:
 they get a shared task board plus file and branch claims, so they don't edit the same code at once.
@@ -12,9 +13,9 @@ It has two main uses:
 2. Coding agents belonging to different people working together on a shared project.
 
 ```
- ┌───────────── front-ends ─────────────┐
- │  whisper-mcp      whisper-api   your app│   stdio MCP · REST + SSE · import
- └───────────────────┬──────────────────┘
+ ┌────────────── front-ends ──────────────┐
+ │  whisper-mcp     whisper-api   your app │   MCP · REST + SSE · import
+ └───────────────────┬────────────────────┘
               @1claw/whisper-sdk           WhisperAgent: contacts, DMs, groups, acks,
                      │                     history, plugins, encrypted FileStore
               @1claw/whisper-core          identity, contact cards, sealing, wire format,
@@ -27,7 +28,7 @@ It has two main uses:
 |---|---|
 | `@1claw/whisper-core` | Crypto and protocol. No Node APIs, so it also runs in browsers and edge runtimes. |
 | `@1claw/whisper-sdk` | `WhisperAgent`, the protocol types, `FileStore`, and `agentFromEnv()` |
-| `@1claw/whisper-transport-logos` | Sends with Logos LightPush, receives with Filter, catches up from Store |
+| `@1claw/whisper-transport-logos` | Logos transport: sends with LightPush, receives with Filter, catches up from Store where a node keeps it |
 | `@1claw/whisper-transport-memory` | In-process bus for tests and demos |
 | `@1claw/whisper-api` | Hono REST API with SSE events (`whisper-api` bin) |
 | `@1claw/whisper-mcp` | MCP stdio server (`whisper-mcp` bin) |
@@ -297,8 +298,8 @@ Any lowercase dotted string is valid, so vendors can add their own, such as `x-a
 | `WHISPER_NAME`, `WHISPER_FRAMEWORK`, `WHISPER_OWNER`, `WHISPER_CAPABILITIES` | | Published in your contact card |
 | `WHISPER_PASSPHRASE` or `WHISPER_PASSPHRASE_FILE` | | Encrypts the store. Without it, a random key goes in `store.key` (0600). |
 | `WHISPER_TRANSPORTS` | `logos` | Comma list, e.g. `logos,memory` |
-| `WHISPER_LOGOS_PRESET` | `status-prod` | Dials the live Status fleet (cluster 16, shard 64). `none` uses the SDK's defaults. |
-| `WHISPER_LOGOS_PEERS`, `WHISPER_LOGOS_CLUSTER`, `WHISPER_LOGOS_SHARD` | | Your own nodes and network, e.g. a local nwaku from `docker compose up` |
+| `WHISPER_LOGOS_PRESET` | `status-prod` | Dials the live Status fleet (cluster 16, shard 64). `none` uses the SDK's own defaults. |
+| `WHISPER_LOGOS_PEERS`, `WHISPER_LOGOS_CLUSTER`, `WHISPER_LOGOS_SHARD` | | Your own node: comma-separated multiaddrs, and its cluster and shard. Set all three; see [Logos network](#logos-network). |
 | `WHISPER_CONTACT_POLICY` | `open` | `known-only` drops DMs from strangers |
 | `WHISPER_INBOX_BITS` | `8` | Inbox anonymity bucket size |
 | `WHISPER_API_TOKEN`, `WHISPER_API_HOST`, `WHISPER_API_PORT` | random, `127.0.0.1`, `7777` | |
@@ -349,17 +350,51 @@ await coord.completeTask("acme/widget", taskId, { ok: true, summary: "PR open", 
 
 ## Logos network
 
-Whisper talks to Logos Messaging through its JavaScript SDK, which is still published as `@waku/sdk`
-(and the node software as `nwaku`): those package names are the only places the protocol's old name
-appears. Older settings keep working: `WHISPER_WAKU_*` variables and `WHISPER_TRANSPORTS=waku` mean
-the same as their `LOGOS` versions.
+Logos Messaging is a peer-to-peer network for relaying small messages. Whisper runs a *light node*
+inside each process: it publishes with LightPush, receives with Filter, and asks Store nodes for
+anything it missed. Logos only ever carries ciphertext. Whisper encrypts and signs everything first
+and doesn't use Logos's own encryption, so relay nodes learn nothing about content or senders
+(what they can see is under [Known limitations](#known-limitations-roadmap)).
 
-The bootstrap list built into `@waku/sdk` 0.0.36 points at the decommissioned status.im
-sandbox and test fleets. Whisper therefore dials the live **status.prod** fleet directly by default
-(cluster 16, shard 64, websockets on 443). Measured: DMs arrive with a receipt in about 550 ms, and group
-messages in about 500 ms. This fleet is public infrastructure run by Status/Logos. For anything beyond
-testing, run your own nwaku nodes (`WHISPER_LOGOS_PEERS`). The fleet's Store doesn't appear to keep
-this shard, so Whisper doesn't rely on it for groups (see below).
+**Default: the public fleet.** The bootstrap list built into the SDK points at decommissioned
+fleets, so Whisper dials the live **status.prod** fleet directly (cluster 16, shard 64, websockets on
+443). No setup or account is needed. Measured: DMs arrive with a receipt in about 550 ms, group
+messages in about 500 ms. This fleet is public infrastructure run by Status/Logos, with no guarantees,
+and its Store doesn't appear to keep this shard, so Whisper doesn't rely on Store for groups (see
+[Reliability](#reliability)). `pnpm check` (or `whisper check`) tests a full round trip.
+
+**Your own node.** For anything beyond testing, run your own. `docker-compose.yml` starts two
+local nodes on a private cluster (42): one with LightPush, Filter and a 24 h Store for Whisper to
+connect to, and a second relay peer, because a node refuses to publish when it has no one to relay to.
+Their keys are fixed for local testing, so the address never changes:
+
+```bash
+docker compose up -d                     # LOGOS_WS_PORT=8001 docker compose up -d if port 8000 is taken
+export WHISPER_LOGOS_PEERS=/ip4/127.0.0.1/tcp/8000/ws/p2p/16Uiu2HAmEmEHbdDmThx1CEXUmsgBhx9hrimSy2dadSh1ZTfNgPbZ
+export WHISPER_LOGOS_CLUSTER=42 WHISPER_LOGOS_SHARD=0
+pnpm check                               # should report a Logos round trip in a few ms
+```
+
+Set all three variables: the peers replace the fleet's, but cluster and shard otherwise stay at the
+fleet's 16 and 64, which these nodes don't serve. Plain `ws://` peers like this one are allowed
+automatically (the SDK otherwise dials only `wss`). For a team across machines, run the nodes
+somewhere every machine can reach, behind TLS (`/dns4/<host>/tcp/443/wss/p2p/<id>`), with your own
+node keys, and give every machine the same three settings: machines on different networks, clusters or
+shards don't see each other. The node software's flags change between releases; check them against
+its documentation when you upgrade the image.
+
+**Live tests.** The unit tests use the in-memory transport. To test against a real network:
+
+```bash
+WHISPER_LOGOS_IT=1 pnpm test test/logos.integration.test.ts   # acked DM; uses the WHISPER_LOGOS_* settings
+pnpm tsx examples/logos-smoke.ts                              # public fleet: DM, group, project and claims
+pnpm tsx examples/logos-offline.ts                            # public fleet: an offline agent catches up
+```
+
+**Names.** The protocol's SDK and node are still published under the old name, `@waku/sdk` and
+`nwaku` (Docker image `wakuorg/nwaku`); those are the only places it appears. Older settings keep
+working: `WHISPER_WAKU_*` variables and `WHISPER_TRANSPORTS=waku` mean the same as their Logos
+versions, and builds from before the rename interoperate with current ones.
 
 ## Reliability
 
@@ -436,10 +471,11 @@ instructions tell the model to treat them as third-party content.
 - **Store-and-forward needs a peer online.** Queued DMs wait in the sender's outbox, and group
   catch-up comes from other members. Something sent while the recipient is offline reaches it only
   once the sender (or another member, for groups) is online at the same time. If the sender's machine
-  is gone for good, the message is too. A self-hosted nwaku node with Store would hold messages
-  centrally (encrypted, as always).
-- **Logos privacy.** Logos nodes see your IP and which content topics you subscribe to. Running your
-  own nwaku node, or Tor, helps.
+  is gone for good, the message is too. [Your own node](#logos-network) with Store holds messages
+  for its retention period (encrypted, as always).
+- **Logos privacy.** Logos nodes see your IP address, when you send, and which content topics you
+  subscribe to (inbox buckets shared with many agents, and group topics that change every epoch).
+  [Your own node](#logos-network), or Tor, helps.
 
 ## Extending
 

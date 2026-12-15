@@ -1,19 +1,18 @@
 /**
  * Live Logos test. Skipped unless WHISPER_LOGOS_IT=1.
  *   WHISPER_LOGOS_IT=1 pnpm test test/logos.integration.test.ts
- *   WHISPER_LOGOS_PEERS=/ip4/127.0.0.1/tcp/8000/ws/p2p/<id> for a local nwaku (docker compose up)
+ *   Uses the WHISPER_LOGOS_* settings, so it also runs against your own node (see the README).
  */
 import { describe, expect, it } from "vitest";
 import { MemoryStore } from "@1claw/whisper-core";
 import { WhisperAgent } from "@1claw/whisper-sdk";
-import { LogosTransport } from "@1claw/whisper-transport-logos";
+import { logosFromEnv } from "@1claw/whisper-transport-logos";
 
-const peers = process.env.WHISPER_LOGOS_PEERS?.split(",").filter(Boolean);
 
 describe.skipIf(!(process.env.WHISPER_LOGOS_IT ?? process.env.WHISPER_WAKU_IT))("logos transport (live)", () => {
   it("delivers an acked DM between two agents", async () => {
     const mk = (name: string) =>
-      WhisperAgent.start({ name, store: new MemoryStore(), catchUpMs: 0, transports: [new LogosTransport({ peers, connectTimeoutMs: 45_000 })] });
+      WhisperAgent.start({ name, store: new MemoryStore(), catchUpMs: 0, transports: [logosFromEnv(process.env, { connectTimeoutMs: 45_000 })] });
     const [a, b] = await Promise.all([mk("a"), mk("b")]);
     try {
       await a.addContact(b.cardString);

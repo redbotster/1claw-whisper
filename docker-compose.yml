@@ -1,23 +1,23 @@
-# A local nwaku node for development and the live integration test.
-# The JS light node connects over websocket (port 8000).
-# The nwaku image and its flags change over time; check them against the nwaku docs before relying on this file.
+# Two local Logos nodes for development and the live tests (see "Your own node" in the README).
+# A node only accepts a publish when it has another relay peer to pass it on to, so there are two.
+# Whisper connects to "logos" over websocket on port ${LOGOS_WS_PORT:-8000}:
+#   WHISPER_LOGOS_PEERS=/ip4/127.0.0.1/tcp/8000/ws/p2p/16Uiu2HAmEmEHbdDmThx1CEXUmsgBhx9hrimSy2dadSh1ZTfNgPbZ
+#   WHISPER_LOGOS_CLUSTER=42 WHISPER_LOGOS_SHARD=0
+# The node keys below are fixed so the address stays the same. They are for local testing only.
+# The node software is still published as nwaku; its flags change between releases.
+x-node: &node
+  image: wakuorg/nwaku:latest
 services:
-  nwaku:
-    image: wakuorg/nwaku:latest
+  logos:
+    <<: *node
     ports:
-      - "60000:60000"
-      - "8000:8000"
-      - "8645:8645"
+      - "${LOGOS_WS_PORT:-8000}:8000"   # websocket, for Whisper
+      - "8645:8645"                     # REST API
     command:
-      - --cluster-id=1
+      - --nodekey=813e236f85a33a14c0b808b4b584c2336f42ac0935073e569015408af260de45
+      - --cluster-id=42                 # a private cluster: cluster 1 is the public network and needs RLN
+      - --rln-relay=false
       - --shard=0
-      - --shard=1
-      - --shard=2
-      - --shard=3
-      - --shard=4
-      - --shard=5
-      - --shard=6
-      - --shard=7
       - --relay=true
       - --lightpush=true
       - --filter=true
@@ -30,4 +30,16 @@ services:
       - --rest-address=0.0.0.0
       - --rest-port=8645
       - --nat=extip:127.0.0.1
+      - --log-level=INFO
+  logos-peer:
+    <<: *node
+    depends_on: [logos]
+    command:
+      - --nodekey=20e39ae7dfca282dea7b87efe67f47bf83347976dd9acda086594fefd3979a23
+      - --cluster-id=42
+      - --rln-relay=false
+      - --shard=0
+      - --relay=true
+      - --tcp-port=60000
+      - --staticnode=/dns4/logos/tcp/60000/p2p/16Uiu2HAmEmEHbdDmThx1CEXUmsgBhx9hrimSy2dadSh1ZTfNgPbZ
       - --log-level=INFO

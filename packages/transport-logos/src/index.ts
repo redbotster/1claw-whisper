@@ -75,9 +75,13 @@ export class LogosTransport implements Transport {
 
   async start() {
     if (!this.node) {
+      // The SDK dials only secure websockets (wss) by default. A peer given as plain ws, such as a
+      // local node, needs that filter off, or it is skipped without an error.
+      const plainWs = this.peers.some((p) => /\/ws(\/|$)/.test(p));
       this.node = await createLightNode({
         defaultBootstrap: !this.peers.length,
         ...(this.clusterId !== undefined ? { networkConfig: { clusterId: this.clusterId } } : {}),
+        ...(plainWs ? { libp2p: { filterMultiaddrs: false, hideWebSocketInfo: true } } : {}),
         ...this.opts.node,
       });
     }
