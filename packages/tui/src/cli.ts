@@ -134,7 +134,7 @@ async function githubGuardrails(slug: string, team: TeamSpec, o: { apply: boolea
     }
   }
   say(`  ${c("33", "!")} GitHub doesn't enforce the policy yet:\n${chk.gaps.map((g) => `      - ${g}`).join("\n")}`);
-  if (!o.apply) say(`      ${c("33", "fix:")} whisper policy apply${chk.admin ? "" : `  (needs a repo admin of ${slug})`}`);
+  if (!o.apply && !chk.gaps.every((g) => /free plan/.test(g))) say(`      ${c("33", "fix:")} whisper policy apply${chk.admin ? "" : `  (needs a repo admin of ${slug})`}`);
   return { ok: false };
 }
 
