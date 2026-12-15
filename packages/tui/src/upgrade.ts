@@ -83,3 +83,39 @@ export async function applyUpdate(dir: string, onLine: Line, steps: Step[] = DEF
   }
   return { from, to };
 }
+
+// ------------------------------------------------------------------ npm installs
+
+/** An npm install of Whisper (not a git checkout): the installed version and where it lives. */
+export interface PackageInstall {
+  name: string;
+  version: string;
+  /** A global install (npm i -g) can upgrade itself; an npx run just needs @latest next time. */
+  global: boolean;
+}
+
+/** Compares the installed package with the npm registry. Same shape as a git check: `behind` is 1 when newer. */
+export async function checkNpmUpdate(p: PackageInstall): Promise<UpdateInfo | undefined> {
+  const latest = await run("npm", ["view", p.name, "version"], process.cwd()).catch(() => "");
+  if (!latest || !/^\d+\.\d+\.\d+/.test(latest)) return undefined;
+  const newer = latest.split(".").map(Number).reduce((acc, n, i) => acc || Math.sign(n - (Number(p.version.split(".")[i]) || 0)), 0) > 0;
+  return { behind: newer ? 1 : 0, ahead: 0, dirty: 0, branch: p.version, upstream: `npm ${p.name}`, incoming: newer ? [`version ${latest}`] : [] };
+}
+
+export async function applyNpmUpdate(p: PackageInstall, onLine: Line): Promise<{ from: string; to: string }> {
+  if (!p.global) throw new Error(`this Whisper runs from npx: quit, then start it with  npx ${p.name}@latest up`);
+  await run("npm", ["install", "-g", `${p.name}@latest`], process.cwd(), onLine);
+  const to = await run("npm", ["view", p.name, "version"], process.cwd()).catch(() => p.version);
+  return { from: p.version, to };
+}
+
+/** The best upgrade path for the Whisper at `dir` (this package's install root or a git checkout). */
+export async function upgradePath(dir: string, pkgDir: string): Promise<{ dir: string; check: () => Promise<UpdateInfo | undefined>; apply: (l: Line) => Promise<{ from: string; to: string }> }> {
+  const isGit = await git(dir, "rev-parse", "--is-inside-work-tree").then((o) => o === "true", () => false);
+  if (isGit) return { dir, check: () => checkForUpdate(dir), apply: (l) => applyUpdate(dir, l) };
+  const { readFile } = await import("node:fs/promises");
+  const { join, sep } = await import("node:path");
+  const own = JSON.parse(await readFile(join(pkgDir, "package.json"), "utf8")) as { version: string };
+  const p: PackageInstall = { name: "@1claw/whisper", version: own.version, global: pkgDir.includes(`${sep}lib${sep}node_modules${sep}`) && !pkgDir.includes(`${sep}_npx${sep}`) };
+  return { dir: pkgDir, check: () => checkNpmUpdate(p), apply: (l) => applyNpmUpdate(p, l) };
+}

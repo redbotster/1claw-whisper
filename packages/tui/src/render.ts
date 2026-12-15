@@ -71,7 +71,19 @@ export function describe(m: WhisperMessage, names: Names, seqOf: (id: string) =>
     case "work.release":
       return { label: "release", text: `${((b.claimIds as string[]) ?? []).length} claim(s)` };
     case "project.info":
-      return { label: "project", text: s(b.repo) };
+      return { label: "project", text: `${s(b.repo)}${b.team ? ` (team of ${Object.keys(b.team as object).length})` : ""}` };
+    case "task.assign":
+      return { label: "task", text: `${s(b.taskId)} → ${names(String(b.assignee))}${b.note ? `: ${s(b.note)}` : ""}` };
+    case "pr.opened":
+      return { label: "PR", text: `#${s(b.number)} opened${b.title ? ` "${s(b.title)}"` : ""}${b.reviewer ? `, reviewer ${names(String(b.reviewer))}` : ""}` };
+    case "review.requested":
+      return { label: "review", text: `#${s(b.number)}: review requested from ${names(String(b.reviewer))}` };
+    case "review.result":
+      return { label: "review", text: `#${s(b.number)} ${s(b.verdict).replace("_", " ")}${b.summary ? `: ${s(b.summary)}` : ""}` };
+    case "pr.merged":
+      return { label: "merged", text: `#${s(b.number)}${b.sha ? ` (${s(b.sha).slice(0, 7)})` : ""}` };
+    case "sys.presence":
+      return { label: "heartbeat", text: `${s(b.status)}${b.activity ? `: ${s(b.activity)}` : ""}` };
     case "code.patch":
       return { label: "patch", text: `${s(b.description ?? "")} (${String(b.diff ?? "").split("\n").length} lines)` };
     case "presence":
@@ -104,10 +116,14 @@ export interface Row {
 
 export interface FrameState {
   header: { name: string; id: string; fingerprint: string; transport: string; target: string };
-  rows: WireEvent[];
+  rows: Array<WireEvent & { via?: string }>;
   showNoise: boolean;
-  view: "split" | "board";
+  view: "split" | "board" | "agents";
   board?: Board;
+  /** Lines for the agents view (whisper up). */
+  agentsPanel?: Line[];
+  /** All identities hosted by this process (whisper up); their messages show as ours. */
+  selfIds?: Set<string>;
   scroll: number;
   notices: Array<{ text: string; style: Style }>;
   input: string;
@@ -138,12 +154,13 @@ function rightLines(ev: WireEvent, w: number, st: FrameState): Line[] {
     return [[[`#${ev.seq}`.padEnd(5), "bold"], ev.outcome === "rejected" ? ["could not verify: dropped", "red"] : ["(cannot decrypt: not addressed to us)", "gray"]]];
   }
   const m = ev.message;
-  const who = (id: string) => (id === st.selfId ? "you" : st.names(id));
+  const mine = (id: string) => id === st.selfId || !!st.selfIds?.has(id);
+  const who = (id: string) => (st.selfIds ? st.names(id) : id === st.selfId ? "you" : st.names(id));
   const to = m.to.kind === "dm" ? who(m.to.id) : `#${st.names(`group:${m.to.id}`)}`;
   const { label, text } = describe(m, st.names, st.seqOf);
   const body = wrap(text, Math.max(10, w - 5), 2);
   return [
-    [[`#${ev.seq}`.padEnd(5), "bold"], [who(m.from), m.from === st.selfId ? "cyan" : "green"], [" → ", "gray"], [to, ""], [`  ${label}`, label === "receipt" || label === "group key" ? "magenta" : "yellow"], [`  ${new Date(m.ts).toLocaleTimeString()}`, "gray"]],
+    [[`#${ev.seq}`.padEnd(5), "bold"], [who(m.from), mine(m.from) ? "cyan" : "green"], [" → ", "gray"], [to, ""], [`  ${label}`, label === "receipt" || label === "group key" || label === "heartbeat" ? "magenta" : label === "PR" || label === "review" || label === "merged" ? "blue" : "yellow"], [`  ${new Date(m.ts).toLocaleTimeString()}`, "gray"]],
     ...body.map((l): Line => [["     ", ""], [l, ""]]),
   ];
 }
@@ -156,7 +173,10 @@ function boardLines(b: Board | undefined, st: FrameState): Line[] {
     [["PROJECT ", "bold"], [b.project?.repo ?? b.name, "cyan"], [`  ${b.members.map((m) => n(m.id)).join(", ")}`, "gray"]],
     [["", ""]],
     [["TASKS", "bold"]],
-    ...(b.tasks.length ? b.tasks.map((t): Line => [[` ${t.status.padEnd(11)} `, statusStyle(t.status)], [`${t.taskId} `, "bold"], [`${t.title} `, ""], [`→ ${n(t.assignee)}`, "gray"]]) : [[[" (none)", "gray"]] as Line]),
+    ...(b.tasks.length ? b.tasks.map((t): Line => [[` ${(t.blockedBy?.length && t.status === "open" ? "blocked" : t.status).padEnd(11)} `, t.blockedBy?.length && t.status === "open" ? "gray" : statusStyle(t.status)], [`${t.taskId} `, "bold"], [`${t.title} `, ""], [`→ ${n(t.assignee)}`, "gray"], [t.blockedBy?.length ? `  after ${t.blockedBy.map((d) => b.tasks.find((x) => x.taskId === d)?.title ?? d).join(", ")}` : "", "gray"]]) : [[[" (none)", "gray"]] as Line]),
+    ...(b.prs.length
+      ? [[["", ""]] as Line, [["PULL REQUESTS", "bold"]] as Line, ...b.prs.map((p): Line => [[` #${String(p.number).padEnd(4)} `, "bold"], [p.state.replace("_", " ").padEnd(18), p.state === "merged" ? "green" : p.state === "approved" ? "cyan" : p.state === "changes_requested" ? "red" : "yellow"], [`${p.title ?? ""} `, ""], [`by ${n(p.author)}${p.reviewer ? `, review ${n(p.reviewer)}` : ""}`, "gray"]])]
+      : []),
     [["", ""]],
     [["CLAIMS", "bold"]],
     ...(b.claims.length ? b.claims.map((c): Line => [[` ${n(c.by).padEnd(10)} `, "yellow"], [[...c.paths, ...(c.branch ? [`branch ${c.branch}`] : [])].join(", "), ""], [c.taskId ? `  (${c.taskId})` : "", "gray"]]) : [[[" (none)", "gray"]] as Line]),
@@ -176,12 +196,23 @@ export function renderFrame(st: FrameState, cols: number, rows: number, ansi = t
   const out: string[] = [];
   out.push(fit([[" WHISPER ", "inverse"], [` ${h.name} `, "bold"], [`${h.id.slice(0, 14)}… `, "gray"], [`fp ${h.fingerprint}  `, "gray"], [`${h.transport}  `, "blue"], ["to: ", "gray"], [h.target, "cyan"]], cols, ansi));
   const leftTitle: Line = [[" ON THE WIRE ", "bold"], ["what Waku nodes relay: ciphertext only", "gray"]];
-  const rightTitle: Line = st.view === "board" ? [[" PROJECT BOARD ", "bold"], ["computed from decrypted group history", "gray"]] : [[" DECRYPTED ", "bold"], ["what only the agents in the conversation see", "gray"]];
+  const rightTitle: Line =
+    st.view === "board" ? [[" PROJECT BOARD ", "bold"], ["computed from decrypted group history", "gray"]]
+    : st.view === "agents" ? [[" AGENTS ", "bold"], ["who is on the team, what each is doing", "gray"]]
+    : [[" DECRYPTED ", "bold"], ["what only the agents in the conversation see", "gray"]];
   out.push(fit(leftTitle, lw, ansi) + fit([["│", "gray"]], 1, ansi) + fit(rightTitle, rw, ansi));
 
   const footer = 3;
   const bodyH = Math.max(1, rows - out.length - footer);
-  const visible = st.rows.filter((e) => st.showNoise || (e.outcome !== "not-for-us" && e.outcome !== "duplicate"));
+  const visible = st.rows.filter(
+    (e) =>
+      st.showNoise ||
+      (e.outcome !== "not-for-us" &&
+        e.outcome !== "duplicate" &&
+        e.message?.type !== "sys.presence" &&
+        // whisper up: a group message between two local agents shows once, as sent.
+        !(e.direction === "in" && e.kind === "group" && e.message && st.selfIds?.has(e.message.from))),
+  );
 
   // Build row blocks from the newest backwards until the body is full.
   const blocks: Array<{ l: Line[]; r: Line[] }> = visible.map((ev) => ({ l: leftLines(ev, lw), r: rightLines(ev, rw, st) }));
@@ -193,7 +224,7 @@ export function renderFrame(st: FrameState, cols: number, rows: number, ansi = t
   }
   const end = Math.max(0, bodyLines.length - st.scroll);
   const slice = bodyLines.slice(Math.max(0, end - bodyH), end);
-  const board = st.view === "board" ? boardLines(st.board, st) : undefined;
+  const board = st.view === "board" ? boardLines(st.board, st) : st.view === "agents" ? (st.agentsPanel ?? [[["no agents", "gray"]]]) : undefined;
   for (let i = 0; i < bodyH; i++) {
     const pair = slice[i - (bodyH - slice.length)];
     const left = pair ? pair[0] : i === 0 && !visible.length ? ([["  waiting for traffic…", "gray"]] as Line) : [];
@@ -203,7 +234,7 @@ export function renderFrame(st: FrameState, cols: number, rows: number, ansi = t
 
   const notice = st.notices.at(-1);
   out.push(fit([["─".repeat(cols), "gray"]], cols, ansi));
-  out.push(fit(notice ? [[` ${notice.text}`, notice.style]] : [[" /help for commands · Tab board/messages · PgUp/PgDn scroll · /raw show all traffic", "gray"]], cols, ansi));
+  out.push(fit(notice ? [[` ${notice.text}`, notice.style]] : [[st.agentsPanel ? " /help for commands · Tab messages/board/agents · /agent start|stop|logs <name> · /raw all traffic" : " /help for commands · Tab board/messages · PgUp/PgDn scroll · /raw show all traffic", "gray"]], cols, ansi));
   out.push(fit([["> ", "bold"], [st.input.length > cols - 3 ? `…${st.input.slice(-(cols - 4))}` : st.input, ""]], cols, ansi));
   return out;
 }

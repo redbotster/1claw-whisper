@@ -23,6 +23,8 @@ export const MessageTypes = {
   GroupSync: "sys.group.sync",
   /** Signed group messages forwarded to a member who missed them (late join or offline). */
   GroupHistory: "sys.group.history",
+  /** Group heartbeat: who is online and what they are doing. Not stored; see agent.presence(). */
+  GroupPresence: "sys.presence",
 } as const;
 
 export const CONTROL_PREFIX = "sys.";
@@ -46,6 +48,8 @@ export interface TaskRequestBody {
   requires?: string[];
   /** Agent id the task is meant for; unassigned tasks go to whoever accepts first. */
   assignee?: string;
+  /** Task ids that must be done first. The board shows the task as blocked until they are. */
+  dependsOn?: string[];
 }
 
 export type TaskStatus = "accepted" | "rejected" | "in_progress" | "blocked" | "done" | "failed";
@@ -81,7 +85,10 @@ export interface CodePatchBody {
 
 export interface PresenceBody {
   status: "online" | "busy" | "away" | "offline";
+  /** What the agent is doing right now, e.g. "reviewing PR #3". */
   activity?: string;
+  /** The task it is working on. */
+  taskId?: string;
 }
 
 export interface AckBody {
@@ -125,4 +132,13 @@ export interface GroupHistoryBody {
 
 export interface GroupRefBody {
   groupId: string;
+}
+
+/** Pairing messages on an invite's rendezvous topic, sealed with the key derived from the invite code. */
+export interface InviteBody {
+  t: "join" | "welcome";
+  /** The sender's card first, then any other cards it hands over (e.g. its teammates on the same machine). */
+  cards: string[];
+  label?: string;
+  nonce: string;
 }

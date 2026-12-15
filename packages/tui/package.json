@@ -9,9 +9,11 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "bin": {
+    "whisper": "./dist/cli.js",
     "whisper-tui": "./dist/bin.js",
     "whisper-doctor": "./dist/doctor.js"
   },
@@ -33,5 +35,8 @@
     "type": "git",
     "url": "https://github.com/redbotster/1claw-whisper.git",
     "directory": "packages/tui"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

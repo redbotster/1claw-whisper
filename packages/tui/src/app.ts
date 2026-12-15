@@ -2,7 +2,8 @@ import { emitKeypressEvents } from "node:readline";
 import { execFile } from "node:child_process";
 import { fingerprint } from "@1claw/whisper-core";
 import { Coordinator, type Board, type WhisperAgent, type WireEvent } from "@1claw/whisper-sdk";
-import { renderFrame, type FrameState, type Style } from "./render.js";
+import { renderFrame, type FrameState, type Line, type Style } from "./render.js";
+import type { TeamHost } from "./host.js";
 import type { UpdateInfo } from "./upgrade.js";
 
 const HELP = [
@@ -21,6 +22,15 @@ const HELP = [
   "/quit",
 ];
 
+const HOST_HELP = [
+  "whisper up: this TUI runs this machine's agents. Tab cycles messages → board → agents.",
+  "/agents                    the team: who's online, what each is doing     /view <name>  show an agent's output",
+  "/agent start|stop|restart <name>   control a local agent                  /logs <name>  its log file",
+  "/invite [machine]          a new pairing code for another machine         /join <code>  pair with the lead's machine",
+  "Messages you type go from this machine's first agent (the lead, if it runs here).",
+  "",
+];
+
 export interface TuiOptions {
   stdin?: NodeJS.ReadStream;
   stdout?: NodeJS.WriteStream;
@@ -36,6 +46,8 @@ export interface TuiOptions {
     /** The Whisper checkout, for the `pnpm agent` hint. */
     whisperDir?: string;
   };
+  /** whisper up: this process hosts several agents of a team; `agent` is the primary one. */
+  host?: TeamHost;
   /** Self-upgrade for a git checkout. */
   upgrade?: {
     dir: string;
@@ -67,8 +79,12 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
   };
   await refreshNames();
 
+  const host = o.host;
+  const hosted = host ? [...host.agents.values()].map((h) => h.agent) : [agent];
+  let viewing: string | undefined = host ? host.local[0] : undefined;
+  let displaySeq = 0;
   const st: FrameState = {
-    header: { name: agent.identity.name, id: agent.id, fingerprint: agent.fingerprint, transport: "", target: "nobody yet (/add or /to)" },
+    header: { name: host ? `${host.local.join("+")} @${host.o.machine}` : agent.identity.name, id: agent.id, fingerprint: agent.fingerprint, transport: "", target: "nobody yet (/add or /to)" },
     rows: [],
     showNoise: false,
     view: "split",
@@ -78,6 +94,48 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
     names: (id) => names.get(id) ?? `${id.replace(/^group:/, "").slice(0, 10)}…`,
     seqOf: (id) => seqByMsg.get(id),
     selfId: agent.id,
+    selfIds: host ? new Set(hosted.map((a) => a.id)) : undefined,
+  };
+  if (host) for (const a of hosted) names.set(a.id, a.identity.name);
+
+  // ---------------------------------------------------------------- agents view (whisper up)
+  const STATE_STYLE: Record<string, Style> = { running: "green", done: "cyan", waiting: "yellow", starting: "yellow", failed: "red", stopped: "gray" };
+  const ago = (ms?: number) => {
+    if (!ms) return "";
+    const s = Math.round((Date.now() - ms) / 1000);
+    return s < 60 ? `${s}s` : s < 3600 ? `${Math.round(s / 60)}m` : `${Math.round(s / 3600)}h`;
+  };
+  const refreshAgents = async () => {
+    if (!host) return;
+    const roster = await host.roster();
+    st.header.target = roster.map((r) => `${r.name}${r.status && r.status !== "offline" && (r.local || Date.now() - (r.at ?? 0) < 180_000) ? "●" : "○"}`).join(" ") + (target ? `  to: ${target.kind === "dm" ? st.names(target.id) : `#${st.names(`group:${target.id}`)}`}` : "");
+    const lines: Line[] = [[["TEAM ", "bold"], [host.o.slug, "cyan"], [`  lead ${host.team.lead} · this machine: ${host.o.machine}`, "gray"]], [["", ""]]];
+    for (const r of roster) {
+      const fresh = r.at && Date.now() - r.at < 180_000;
+      const st2 = r.local ? (r.state ?? "") : !r.status ? "not seen" : r.status === "offline" ? "offline" : fresh ? r.status : `quiet ${ago(r.at)}`;
+      const h = host.agents.get(r.name);
+      lines.push([
+        [r.name === viewing ? "▸ " : "  ", "cyan"],
+        [r.name.padEnd(10), "bold"],
+        [`${r.machine.padEnd(9)} `, "gray"],
+        [st2.padEnd(10), r.local ? (STATE_STYLE[r.state ?? ""] ?? "") : fresh && r.status !== "offline" ? "green" : "gray"],
+        [r.activity ? ` ${r.activity}` : h?.why ? ` ${h.why}` : "", h?.state === "failed" ? "red" : ""],
+      ]);
+    }
+    const v = viewing && host.agents.get(viewing);
+    if (v) {
+      lines.push([["", ""]], [[`OUTPUT ${v.name}`, "bold"], [`  ${v.logFile ? v.logFile.replace(/.*\.whisper\//, ".whisper/") : ""}`, "gray"]]);
+      for (const l of v.lines.slice(-200)) lines.push([[` ${l}`, l.startsWith("💬") ? "" : l.startsWith("→") ? "gray" : l.startsWith("!") || l.startsWith("failed") ? "red" : "yellow"]]);
+    }
+    const invites = [...host.invites.entries()];
+    if (invites.length) {
+      lines.push([["", ""]], [["PAIRING", "bold"]]);
+      for (const [m, code] of invites) lines.push([[` ${m}: `, "gray"], [`whisper up --repo ${host.o.slug} --machine ${m} --join ${code}`, "cyan"]]);
+    }
+    // Keep the bottom (newest output) in view.
+    const room = Math.max(5, (stdout.rows || 30) - 6);
+    st.agentsPanel = lines.length > room ? [...lines.slice(0, roster.length + 2), [["  …", "gray"]], ...lines.slice(-(room - roster.length - 3))] : lines;
+    draw();
   };
 
   // ---------------------------------------------------------------- drawing
@@ -125,17 +183,20 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
     target = t;
     st.header.target = !t ? "nobody" : t.kind === "dm" ? st.names(t.id) : `#${st.names(`group:${t.id}`)}`;
     void refreshBoard();
+    if (host) void refreshAgents();
   };
 
   // ---------------------------------------------------------------- agent events
-  const offs = [
-    agent.on("wire", (ev: WireEvent) => {
+  const onWire = (ev: WireEvent) => {
+      if (host) ev = { ...ev, seq: ++displaySeq };
       if (ev.messageId && !seqByMsg.has(ev.messageId)) seqByMsg.set(ev.messageId, ev.seq);
       st.rows.push(ev);
       if (st.rows.length > 1000) st.rows.splice(0, st.rows.length - 1000);
       if (ev.message?.to.kind === "group" && target?.kind === "group" && ev.message.to.id === target.id) void refreshBoard();
       draw();
-    }),
+  };
+  const offs = [
+    ...hosted.map((a) => a.on("wire", onWire)),
     agent.on("contact", () => void refreshNames().then(draw)),
     agent.on("delivered", (d) => {
       if (d.attempts > 0) notice(`queued message delivered to ${st.names(d.to)} after ${Math.round(d.afterMs / 1000)} s`, "green");
@@ -147,10 +208,33 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
     agent.on("group", (g, change) => {
       void refreshNames().then(() => {
         notice(`group ${change}: ${g.name} (${g.members.length} members, key epoch ${g.epoch})`, "magenta");
-        if (change === "joined" && !target) setTarget({ kind: "group", id: g.id });
+        if (change === "joined" && (!target || (host && g.name === host.o.slug))) setTarget({ kind: "group", id: g.id });
       });
     }),
   ];
+
+  if (host) {
+    const onLog = (text: string, level: string) => notice(text, level === "good" ? "green" : level === "warn" ? "yellow" : level === "bad" ? "red" : "gray");
+    let pendingRefresh = false;
+    const onChange = () => {
+      if (pendingRefresh) return;
+      pendingRefresh = true;
+      setTimeout(() => {
+        pendingRefresh = false;
+        void refreshAgents();
+      }, 150);
+    };
+    const onInvite = (i: { machine: string; command: string }) => {
+      void copy(i.command).then((c) => notice(`Pair ${i.machine}: run there  ${i.command}${c ? "  (copied)" : ""}`, "cyan"));
+    };
+    host.on("log", onLog);
+    host.on("change", onChange);
+    host.on("invite", onInvite);
+    offs.push(() => host.off("log", onLog), () => host.off("change", onChange), () => host.off("invite", onInvite));
+    const tick = setInterval(onChange, 5000);
+    tick.unref?.();
+    offs.push(() => clearInterval(tick));
+  }
 
   o.mcp?.onChange((n) => notice(n ? `a coding agent attached over MCP (${n} session${n > 1 ? "s" : ""}): its traffic shows up here` : "coding agent detached", "magenta"));
 
@@ -248,9 +332,49 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
     const [cmd, ...args] = line.trim().split(/\s+/);
     if (!cmd) return;
     switch (cmd) {
+      case "/agents":
+        if (!host) throw new Error("/agents is for whisper up");
+        st.view = "agents";
+        return refreshAgents();
+      case "/view":
+      case "/logs": {
+        if (!host) throw new Error(`${cmd} is for whisper up`);
+        const h = host.agents.get(args[0] ?? "");
+        if (!h) throw new Error(`no local agent "${args[0] ?? ""}" (here: ${host.local.join(", ")})`);
+        viewing = h.name;
+        st.view = "agents";
+        if (cmd === "/logs") notice(h.logFile ? `log: ${h.logFile}` : `${h.name} hasn't started yet`, "gray");
+        return refreshAgents();
+      }
+      case "/agent": {
+        if (!host) throw new Error("/agent is for whisper up");
+        const [action, name] = args;
+        if (!name || !["start", "stop", "restart"].includes(action ?? "")) throw new Error("usage: /agent start|stop|restart <name>");
+        if (action === "start") await host.startAgent(name, true);
+        else if (action === "stop") await host.stopAgent(name);
+        else await host.restartAgent(name);
+        viewing = name;
+        st.view = "agents";
+        notice(`${name}: ${action === "stop" ? "stopped" : action === "start" ? "started" : "restarted"}`, "green");
+        return refreshAgents();
+      }
+      case "/invite": {
+        if (!host) throw new Error("/invite is for whisper up (or use whisper_invite over MCP)");
+        const machines = [...new Set(Object.values(host.team.agents).map((a) => a.machine))].filter((m) => m !== host.o.machine);
+        const m = args[0] ?? machines[0];
+        if (!m) throw new Error("every agent in the team runs on this machine");
+        await host.makeInvite(m);
+        return;
+      }
+      case "/join": {
+        if (!host) throw new Error("/join is for whisper up");
+        if (!args[0]) throw new Error("usage: /join <code>");
+        void host.join(args[0]).catch((e) => notice(`pairing failed: ${(e as Error).message}`, "red"));
+        return notice("pairing… (waits for the lead's machine to answer)", "gray");
+      }
       case "/help":
         leaveAlt();
-        stdout.write(`\n${HELP.join("\n")}\n\nPress Enter to return.`);
+        stdout.write(`\n${host ? `${HOST_HELP.join("\n")}\n` : ""}${HELP.join("\n")}\n\nPress Enter to return.`);
         await new Promise((r) => stdin.once("keypress", r));
         enterAlt();
         return;
@@ -371,8 +495,9 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
     }
     if (key.name === "backspace") st.input = st.input.slice(0, -1);
     else if (key.name === "tab") {
-      st.view = st.view === "board" ? "split" : "board";
+      st.view = host ? (st.view === "split" ? "board" : st.view === "board" ? "agents" : "split") : st.view === "board" ? "split" : "board";
       void refreshBoard();
+      if (st.view === "agents") void refreshAgents();
     } else if (key.name === "pageup") st.scroll += 10;
     else if (key.name === "pagedown") st.scroll = Math.max(0, st.scroll - 10);
     else if (key.name === "escape") st.input = "";
@@ -387,7 +512,19 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
   stdout.on("resize", onResize);
 
   enterAlt();
-  if (!(await agent.contacts()).length) notice("No contacts yet. Type /card to show yours, then /add the other agent's card.", "yellow");
+  if (host) {
+    const g = (await agent.groups()).find((x) => x.name === host.o.slug);
+    if (g) setTarget({ kind: "group", id: g.id });
+    st.view = "agents";
+    void refreshAgents();
+    notice(`whisper up: ${host.local.join(", ")} on ${host.o.machine}. Tab cycles messages, board and agents; /help for commands.`, "gray");
+    // Pairing codes made before the screen was up.
+    for (const [m, code] of host.invites) {
+      const command = `whisper up --repo ${host.o.slug} --machine ${m} --join ${code}`;
+      const copied = await copy(command);
+      notice(`Pair ${m}: run there  ${command}${copied ? "  (copied)" : ""}`, "cyan");
+    }
+  } else if (!(await agent.contacts()).length) notice("No contacts yet. Type /card to show yours, then /add the other agent's card.", "yellow");
   else if (o.mcp && !o.mcp.sessions()) notice("Ready. /mcp shows how to connect a coding agent to this identity.", "gray");
 
   // Look for a newer Whisper now and every 30 minutes; say so once per new upstream state.

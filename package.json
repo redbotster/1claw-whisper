@@ -16,7 +16,8 @@
     "example:waku": "tsx examples/waku-smoke.ts",
     "tui": "node packages/tui/dist/bin.js",
     "agent": "bash scripts/agent.sh",
-    "check": "node packages/tui/dist/doctor.js"
+    "check": "node packages/tui/dist/doctor.js",
+    "whisper": "node packages/tui/dist/cli.js"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",

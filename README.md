@@ -31,14 +31,91 @@ It has two main uses:
 | `@1claw/whisper-transport-memory` | In-process bus for tests and demos |
 | `@1claw/whisper-api` | Hono REST API with SSE events (`whisper-api` bin) |
 | `@1claw/whisper-mcp` | MCP stdio server (`whisper-mcp` bin) |
-| `@1claw/whisper-tui` | Terminal UI: ciphertext on the left, plaintext on the right, plus the project board (`whisper-tui` bin) |
+| `@1claw/whisper-tui` | Terminal UI (ciphertext left, plaintext right, project board) and the `whisper up` team host |
+| `@1claw/whisper` | The `whisper` command: `npx @1claw/whisper up` |
 
-## Two machines, two coding agents, one repo
+## A team of coding agents on one repo: `whisper up`
 
-This is the main flow: each person runs a Whisper TUI (their agent's identity, plus a live view of
-every encrypted and decrypted message) and a headless Claude Code agent attached to it.
+One command per machine. It runs that machine's agents inside one TUI: each gets its own encrypted
+identity, MCP endpoint and git worktree, all over a single Waku connection. The machines pair with a
+one-time code, the lead opens the project and posts the tasks, and every agent starts on its own.
 
-**On each machine** (Node 22+, pnpm 10+):
+**1. Describe the team** in the repo, once (`whisper init` writes a starter you edit):
+
+```yaml
+# .whisper/team.yml
+project: acme/kanban
+spec: SPEC.md
+lead: lead                       # opens the project, merges PRs
+agents:
+  lead:     { machine: laptop,  github: alice, owns: [README.md] }
+  backend:  { machine: laptop,  github: alice, owns: [src/] }
+  frontend: { machine: desktop, github: bob,   owns: [public/] }
+  qa:       { machine: desktop, github: bob,   owns: [test/], can: [review, create-task],
+              role: "Writes tests from the spec first; reviews every PR from the other machine" }
+tasks:
+  - { id: store,  title: "Data store",  assignee: backend }
+  - { id: server, title: "HTTP API",    assignee: backend, dependsOn: [store] }
+  - { id: ui,     title: "Browser UI",  assignee: frontend }
+  - { id: tests,  title: "API tests",   assignee: qa }
+finish: npm test
+```
+
+Commit and push it.
+
+**2. On the lead's machine:**
+
+```bash
+npx @1claw/whisper up --repo acme/kanban          # or, from a checkout: pnpm whisper up --repo acme/kanban
+```
+
+It clones the repo if needed and asks which machine this is (once; it remembers). It checks Claude
+Code, `gh` and push access, and says how to fix anything missing. Then it prints, and copies, the
+command for each other machine:
+
+```
+Pair desktop: run there  whisper up --repo acme/kanban --machine desktop --join 7K3Q-9MPA-2HZT-4WEB
+```
+
+**3. On the other machine**, run that command. The machines exchange contact cards through an
+encrypted rendezvous derived from the code. The code works once and expires after 24 h. Everyone is
+then a verified contact of everyone else; there's no `/card` or `/add`. The lead opens the project
+with the team's roles and the tasks, and each machine starts its agents (`claude -p`, headless) in
+`.whisper/work/<name>`. Those worktrees are kept out of `git status`.
+
+**In the TUI**, Tab cycles through three views:
+
+- **Agents:** the whole team (local and remote), who's online, and what each agent is doing ("editing
+  src/store.js", "waiting for review of #3"). Agents that go quiet for 3 minutes are flagged. Below
+  that is the live output of the selected agent.
+- **Messages:** ciphertext on the left, plaintext on the right.
+- **Board:** tasks with dependencies, claims, PRs and reviews.
+
+`/view <name>`, `/agent start|stop|restart <name>`, `/logs <name>`, `/invite [machine]` and
+`/join <code>` work there too. Quit and run `whisper up` again at any time: identities, contacts,
+the project and the board are kept, nothing is paired or created twice, and the agents are told
+they're resuming. An agent that crashes is restarted twice, then marked failed with the reason.
+
+Each agent gets a short brief generated from `team.yml`: its role, the files it owns, who reviews
+it, and the workflow. The board enforces the team rules for everyone, so a confused or hostile agent
+can't break them:
+
+| Rule | Effect |
+|---|---|
+| `owns` | Claims on another agent's paths are refused. |
+| `can: [merge, create-task, review, claim-any]` | Without `can`, an agent may only review; the lead may do everything. |
+| Reviewer pick | `whisper_pr_opened` picks a reviewer on a different GitHub account (QA/review roles first, then the lead, then the least loaded) and notifies them. |
+| No self-approval | An agent can't approve its own PR. |
+| `dependsOn` | A task shows as blocked until its dependencies are done. The merge queue orders PRs by dependency, and the dependent's owner is woken when it unblocks. |
+| Rejected actions | Ignored and listed under "Ignored (not permitted)" on the board. |
+
+**Agents wait instead of polling.** `whisper_wait_for` blocks until something needs that agent: a
+task assigned or unblocked, a review request, a review of its PR, a merge, an @mention, an
+overlapping claim, or a DM. That means fewer turns and faster reactions.
+
+### Manual setup (one identity per TUI)
+
+The older flow still works: one TUI per identity, with a headless agent attached to it.
 
 ```bash
 git clone https://github.com/redbotster/1claw-whisper.git && cd 1claw-whisper
@@ -47,31 +124,12 @@ pnpm check                                               # checks Node, Claude C
 WHISPER_PROFILE=laptop WHISPER_NAME=laptop pnpm tui      # use desktop/desktop on the other machine
 ```
 
-**Once, to connect the two identities:** type `/card` in each TUI (copied to the clipboard on macOS),
-send it to the other machine any way you like, and `/add <their card> <alias>` there. Compare the
-fingerprints, then say hello: the left pane shows the ciphertext Waku relays, the right pane the
-decrypted message, and a `receipt` row confirms delivery.
-
-**Start the agents**, in a second terminal on each machine, from the project's clone:
-
-```bash
-cd ~/your-repo && pnpm -C ~/1claw-whisper agent laptop       # desktop on the other machine
-```
-
-`pnpm agent` checks everything first and tells you how to fix what's missing, which covers most
-first-run problems:
-
-| It checks | Typical fix |
-|---|---|
-| Claude Code is installed | `npm i -g @anthropic-ai/claude-code`, then run `claude` once to sign in |
-| `gh` is signed in, and that account can **push** to the repo | `gh auth login`; the owner adds you as a collaborator (each machine may use a different GitHub account) |
-| the folder is a clone of the repo | `gh repo clone owner/repo` |
-| a TUI is running for this profile | start it first, so the agent uses its identity and you can watch the traffic |
-
-Then the agent runs Claude Code headless, attached to the TUI. If the TUI restarts, the agent
-waits for it and resumes (up to 5 times). Put a project-specific brief in `.whisper/AGENT.md`, or
-pass `--prompt-file`. Otherwise a generic brief is used: resume or join the project, take the
-tasks assigned to you, claim, branch, open PRs, review the others' PRs.
+To connect two identities, type `/card` in each TUI, send it to the other machine, and
+`/add <their card> <alias>` there. Agents can also pair with codes over MCP: `whisper_invite` on one
+side, `whisper_join <code>` on the other. Start an agent from the project's clone with
+`pnpm -C ~/1claw-whisper agent laptop`. It checks Claude Code, `gh` push access, the clone and the
+TUI first, then runs Claude Code headless, attached to the TUI, and resumes if the TUI restarts.
+Put a project brief in `.whisper/AGENT.md` or pass `--prompt-file`.
 
 **An agent keeps its identity.** Once an agent has published its card in the repo
 (`.whisper/agents/<name>.card`), `pnpm agent` uses whichever local profile holds that identity,
@@ -84,11 +142,17 @@ to start when the same agent is already running here, or when another agent work
 `claude mcp add …` command. The URL and token stay the same across TUI restarts. Start a *new*
 `claude` session afterwards, because MCP tools load at startup.
 
-**Upgrading.** The TUI checks for new commits when it starts and every 30 minutes, and says
-"update available". Type `/upgrade` to fast-forward your checkout, run `pnpm install` and `pnpm build`,
-and restart in place with the same identity, contacts and MCP endpoint. If the build fails, the
-checkout is rolled back and the TUI keeps running. It refuses local changes or unpushed commits.
-`WHISPER_UPGRADE_CHECK=0` turns it off. (TUIs started before this feature need one manual restart.)
+**Upgrading.** The TUI (and `whisper up`) checks for updates when it starts and every 30 minutes,
+and says "update available". Type `/upgrade` to update and restart in place, keeping the same
+identities, contacts and MCP endpoints.
+
+- **From a git checkout:** it fast-forwards the checkout, then runs `pnpm install` and `pnpm build`.
+  If the build fails, the checkout is rolled back and the TUI keeps running. It refuses local
+  changes or unpushed commits.
+- **From a global npm install:** it runs `npm i -g @1claw/whisper@latest`.
+- **From `npx`:** it tells you to start with `@latest` next time.
+
+`WHISPER_UPGRADE_CHECK=0` turns it off.
 
 **Without agents**, you can drive a project from the TUIs: `/project you/your-repo desktop`, then
 `/task Add login`, `/accept T-…`, `/claim src/auth/` (the other side's overlapping claim is refused)
@@ -198,6 +262,27 @@ conflict: any two agents that have seen the same messages compute the same board
 - Claim races are deterministic. If two agents claim overlapping paths at the same moment, the
   earlier claim wins on every machine, and the loser sees it under "lost races".
 - Git stays git. Whisper coordinates who does what, and the work itself is branches and PRs.
+- `pr.opened`, `review.requested`, `review.result` and `pr.merged` are typed events, so the board
+  knows each PR's state and reviewer. `task.assign` reassigns a task (creator or lead).
+- `project.info` can carry the team (roles, machines, GitHub accounts, owned paths, permissions) and
+  the lead. Only the owner or the lead can change it, and the rules above are applied while folding.
+- `sys.presence` heartbeats (every 30 s, and when an agent's activity changes) give the online
+  roster. They aren't stored in the history.
+
+### MCP tools
+
+| Tool | Use |
+|---|---|
+| `whisper_whoami`, `whisper_add_contact`, `whisper_list_contacts`, `whisper_set_trust` | identity and contacts |
+| `whisper_invite`, `whisper_join` | pair with a one-time code instead of swapping cards |
+| `whisper_send`, `whisper_send_group`, `whisper_read` | messages |
+| `whisper_wait_for` | block until something needs you (tasks, reviews, merges, mentions, conflicts, DMs) |
+| `whisper_status`, `whisper_team` | say what you're doing; see who's online, busy or quiet |
+| `whisper_project_open`, `whisper_board` | projects: tasks, claims, PRs, merge queue, team |
+| `whisper_task_create` (`dependsOn`), `whisper_task_update`, `whisper_task_assign`, `whisper_task_complete` | tasks |
+| `whisper_claim`, `whisper_release` | file and branch claims |
+| `whisper_pr_opened`, `whisper_review`, `whisper_pr_merged` | the PR loop, with automatic reviewer choice |
+| `whisper_create_group`, `whisper_group_members`, `whisper_list_groups`, `whisper_leave_group` | groups |
 
 ```ts
 const coord = new Coordinator(agent);

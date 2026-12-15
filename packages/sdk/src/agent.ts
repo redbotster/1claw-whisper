@@ -42,6 +42,7 @@ import {
   type GroupRefBody,
   type GroupSnapshot,
   type GroupSyncBody,
+  type PresenceBody,
   type SignedGroupMessage,
 } from "./protocol.js";
 
@@ -178,6 +179,11 @@ export interface AgentOptions {
    * Default true.
    */
   announceOnStart?: boolean;
+  /**
+   * How often to send a presence heartbeat to each group (status, current activity, task), so members
+   * can see who is online and spot a stalled agent. Default 30 s; 0 disables. Not stored in history.
+   */
+  presenceIntervalMs?: number;
   plugins?: WhisperPlugin[];
   logger?: Logger;
 }
@@ -257,8 +263,20 @@ type AgentEvents = {
   delivered: [{ id: string; to: string; afterMs: number; attempts: number }];
   /** Forwarded group history was stored. */
   history: [{ groupId: string; from: string; added: number }];
+  /** A group member's presence heartbeat (or our own, when it changes). */
+  presence: [PresenceEntry];
+  /** Someone joined with one of our invite codes (see createInvite in invite.ts). */
+  invite: [{ peer: Contact; cards: ContactCard[]; label?: string }];
   error: [WhisperError | Error];
 };
+
+/** The last presence heartbeat seen from one member of one group. */
+export interface PresenceEntry extends PresenceBody {
+  agentId: string;
+  groupId: string;
+  /** When it was sent (sender clock). */
+  at: number;
+}
 
 const K = {
   identity: "identity",
@@ -308,6 +326,11 @@ export class WhisperAgent extends Emitter<AgentEvents> {
   private readonly syncAnswered = new Map<string, number>();
   private pendingLock: Promise<unknown> = Promise.resolve();
   private flushing = false;
+  private myPresence: PresenceBody = { status: "online" };
+  private readonly presenceMap = new Map<string, PresenceEntry>();
+  private presenceTimer?: ReturnType<typeof setInterval>;
+  private presenceSentAt = 0;
+  private presencePending?: ReturnType<typeof setTimeout>;
 
   private constructor(identity: Identity, opts: AgentOptions) {
     super();
@@ -328,6 +351,7 @@ export class WhisperAgent extends Emitter<AgentEvents> {
       groupHistory: opts.groupHistory ?? 200,
       groupRedeliverMs: opts.groupRedeliverMs ?? 15_000,
       announceOnStart: opts.announceOnStart ?? true,
+      presenceIntervalMs: opts.presenceIntervalMs ?? 30_000,
       dmRetryWindowMs: opts.dmRetryWindowMs ?? 7 * 86400_000,
     };
     this.plugins = opts.plugins ?? [];
@@ -377,7 +401,12 @@ export class WhisperAgent extends Emitter<AgentEvents> {
       void this.syncGroups(lastOnline).catch((e) => this.log.warn("group sync failed", e));
       if (this.opts.announceOnStart) void this.announce().catch((e) => this.log.warn("announce failed", e));
       void this.flushOutbox(true, undefined, startedAt).catch((e) => this.log.warn("outbox flush failed", e)); // left over from before this start
+      void this.broadcastPresence().catch(() => {});
     }, settleMs).unref?.();
+    if (this.opts.presenceIntervalMs > 0) {
+      this.presenceTimer = setInterval(() => void this.broadcastPresence().catch(() => {}), this.opts.presenceIntervalMs);
+      this.presenceTimer.unref?.();
+    }
     this.redeliverTimer = setInterval(() => {
       void this.redeliverKeys().catch((e) => this.log.warn("key redelivery failed", e));
       void this.flushOutbox().catch((e) => this.log.warn("outbox flush failed", e));
@@ -388,6 +417,14 @@ export class WhisperAgent extends Emitter<AgentEvents> {
 
   async stop() {
     if (!this.running) return;
+    clearInterval(this.presenceTimer);
+    clearTimeout(this.presencePending);
+    if (this.opts.presenceIntervalMs > 0) {
+      this.myPresence = { status: "offline" };
+      await this.broadcastPresence().catch(() => {});
+    }
+    for (const u of this.rawSubs) await u().catch(() => {});
+    this.rawSubs.clear();
     this.running = false;
     clearInterval(this.redeliverTimer);
     await this.opts.store.set(K.meta("lastOnline"), Date.now());
@@ -397,6 +434,96 @@ export class WhisperAgent extends Emitter<AgentEvents> {
     await this.queue;
     await Promise.all(this.opts.transports.map((t) => t.stop().catch(() => {})));
     await this.opts.store.close?.();
+  }
+
+  // ---------------------------------------------------------------- presence
+
+  /**
+   * Updates what this agent tells its groups it is doing ("reviewing PR #3"), and sends it now.
+   * Heartbeats repeat it every presenceIntervalMs.
+   */
+  async setPresence(p: Partial<PresenceBody>): Promise<void> {
+    const next = { ...this.myPresence, ...p };
+    if (p.activity === "") delete next.activity;
+    if (p.taskId === "") delete next.taskId;
+    const changed = JSON.stringify(next) !== JSON.stringify(this.myPresence);
+    this.myPresence = next;
+    if (!changed) return;
+    // At most one presence message every 2 s; the latest state wins.
+    const wait = this.presenceSentAt + 2000 - Date.now();
+    if (wait > 0) {
+      if (!this.presencePending) {
+        this.presencePending = setTimeout(() => {
+          this.presencePending = undefined;
+          void this.broadcastPresence().catch(() => {});
+        }, wait);
+        this.presencePending.unref?.();
+      }
+      return;
+    }
+    await this.broadcastPresence();
+  }
+
+  /** Latest presence per member, for one group or all, newest first. Includes this agent. */
+  async presence(groupRef?: string): Promise<PresenceEntry[]> {
+    const groups = groupRef ? [await this.requireGroup(groupRef)] : await this.opts.store.list<GroupState>(K.group("")).then((l) => l.map(([, g]) => g));
+    const out: PresenceEntry[] = [];
+    for (const g of groups) {
+      for (const id of Object.keys(g.members)) {
+        if (id === this.id) out.push({ ...this.myPresence, agentId: id, groupId: g.id, at: this.presenceSentAt || Date.now() });
+        else {
+          const e = this.presenceMap.get(`${g.id}|${id}`);
+          if (e) out.push(e);
+        }
+      }
+    }
+    return out.sort((a, b) => b.at - a.at);
+  }
+
+  get currentPresence(): PresenceBody {
+    return { ...this.myPresence };
+  }
+
+  private async broadcastPresence() {
+    if (!this.running || this.opts.presenceIntervalMs <= 0) return;
+    this.presenceSentAt = Date.now();
+    for (const [, g] of await this.opts.store.list<GroupState>(K.group(""))) {
+      if (!g.members[this.id] || Object.keys(g.members).length < 2) continue;
+      const key = this.epochKey(g);
+      const m = this.build({ kind: "group", id: g.id, epoch: g.epoch }, MessageTypes.GroupPresence, this.myPresence, {});
+      await this.publish(groupTopicFor(key), sealGroup(this.identity, key, m), { kind: "control", message: m }).catch(() => {});
+    }
+    for (const [, g] of await this.opts.store.list<GroupState>(K.group(""))) {
+      this.emit("presence", { ...this.myPresence, agentId: this.id, groupId: g.id, at: this.presenceSentAt });
+    }
+  }
+
+  // ---------------------------------------------------------------- raw topics (rendezvous)
+
+  private readonly rawSubs = new Set<Unsubscribe>();
+
+  /**
+   * Subscribes to a topic outside the encrypted message flow, on every transport. For protocols
+   * that bring their own sealing, such as invite rendezvous. Payloads arrive as-is.
+   */
+  async subscribeRaw(topic: string, handler: (payload: Uint8Array) => void): Promise<Unsubscribe> {
+    const unsubs = await Promise.all(this.opts.transports.map((t) => t.subscribe(topic, (env) => handler(env.payload)).catch(() => async () => {})));
+    const u: Unsubscribe = async () => {
+      if (!this.rawSubs.delete(u)) return;
+      for (const x of unsubs) await x().catch(() => {});
+    };
+    this.rawSubs.add(u);
+    return u;
+  }
+
+  /** Publishes already-sealed bytes on a raw topic (see subscribeRaw). */
+  async publishRaw(topic: string, payload: Uint8Array): Promise<void> {
+    await this.publish(topic, payload);
+  }
+
+  /** @internal used by invites to announce a join. */
+  emitInvite(e: { peer: Contact; cards: ContactCard[]; label?: string }) {
+    this.emit("invite", e);
   }
 
   // ---------------------------------------------------------------- identity
@@ -603,6 +730,12 @@ export class WhisperAgent extends Emitter<AgentEvents> {
   async group(id: string): Promise<GroupInfo | undefined> {
     const g = await this.opts.store.get<GroupState>(K.group(id));
     return g && this.toInfo(g);
+  }
+
+  /** The signed contact cards of a group's members, as the admin distributed them. */
+  async groupMemberCards(groupRef: string): Promise<ContactCard[]> {
+    const g = await this.requireGroup(groupRef);
+    return Object.values(g.members);
   }
 
   private async requireGroup(ref: string): Promise<GroupState> {
@@ -1204,6 +1337,24 @@ export class WhisperAgent extends Emitter<AgentEvents> {
     const g = await this.opts.store.get<GroupState>(K.group(key.groupId));
     if (!g) return { outcome: "ignored", id: m.id };
     if (!g.members[m.from]) throw new WhisperError("NOT_A_MEMBER", `group message from non-member ${m.from}`);
+    if (m.type === MessageTypes.GroupPresence) {
+      if (m.ts > Date.now() + this.opts.maxClockSkewMs) return { outcome: "rejected", id: m.id };
+      const k = `${g.id}|${m.from}`;
+      const prev = this.presenceMap.get(k);
+      if (prev && prev.at >= m.ts) return { outcome: "duplicate", id: m.id, control: true };
+      const b = (m.body ?? {}) as PresenceBody;
+      const entry: PresenceEntry = {
+        status: ["online", "busy", "away", "offline"].includes(b.status) ? b.status : "online",
+        activity: typeof b.activity === "string" ? b.activity.slice(0, 200) : undefined,
+        taskId: typeof b.taskId === "string" ? b.taskId.slice(0, 64) : undefined,
+        agentId: m.from,
+        groupId: g.id,
+        at: m.ts,
+      };
+      this.presenceMap.set(k, entry);
+      this.emit("presence", entry);
+      return { outcome: "decrypted", id: m.id, control: true, message: m };
+    }
     if (!(await this.acceptable(m))) return { outcome: "duplicate", id: m.id };
     const contact = await this.getContact(m.from);
     if (contact?.trust === "blocked") return { outcome: "ignored", id: m.id };
