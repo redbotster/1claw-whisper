@@ -13,6 +13,7 @@ const HELP = [
   "/group <name> <who...>     new encrypted group    /g <name|repo>  talk in a group   /groups",
   "/project <owner/repo> <who...>   open a repo project (group + board)",
   "/board                     toggle board (also Tab)",
+  "/left  (or Ctrl-E)         left pane: ciphertext on the wire ⇄ decrypted messages",
   "/task <title>              add a task             /accept <taskId>   take a task",
   "/claim <path...>           claim files/dirs       /release           release your claims",
   "/done <taskId> <summary>   complete a task (add a PR URL in the summary)",
@@ -332,6 +333,9 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
     const [cmd, ...args] = line.trim().split(/\s+/);
     if (!cmd) return;
     switch (cmd) {
+      case "/left":
+        st.leftMode = st.leftMode === "plain" ? "wire" : "plain";
+        return notice(st.leftMode === "plain" ? "left pane: decrypted messages (Ctrl-E or /left to switch back)" : "left pane: ciphertext on the wire", "gray");
       case "/agents":
         if (!host) throw new Error("/agents is for whisper up");
         st.view = "agents";
@@ -478,6 +482,10 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
   const onKey = (str: string | undefined, key: { name?: string; ctrl?: boolean; meta?: boolean; sequence?: string } = {}) => {
     if (!alt) return; // a "press Enter" prompt owns the keyboard
     if (key.ctrl && key.name === "c") return quit();
+    if (key.ctrl && key.name === "e") {
+      st.leftMode = st.leftMode === "plain" ? "wire" : "plain";
+      return draw();
+    }
     if (key.name === "return" || key.name === "enter") {
       const line = st.input;
       st.input = "";

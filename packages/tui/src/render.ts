@@ -119,6 +119,8 @@ export interface FrameState {
   rows: Array<WireEvent & { via?: string }>;
   showNoise: boolean;
   view: "split" | "board" | "agents";
+  /** What the left pane shows: the ciphertext on the wire (default) or the decrypted messages. */
+  leftMode?: "wire" | "plain";
   board?: Board;
   /** Lines for the agents view (whisper up). */
   agentsPanel?: Line[];
@@ -195,11 +197,16 @@ export function renderFrame(st: FrameState, cols: number, rows: number, ansi = t
   const h = st.header;
   const out: string[] = [];
   out.push(fit([[" WHISPER ", "inverse"], [` ${h.name} `, "bold"], [`${h.id.slice(0, 14)}… `, "gray"], [`fp ${h.fingerprint}  `, "gray"], [`${h.transport}  `, "blue"], ["to: ", "gray"], [h.target, "cyan"]], cols, ansi));
-  const leftTitle: Line = [[" ON THE WIRE ", "bold"], ["what Waku nodes relay: ciphertext only", "gray"]];
+  const plainLeft = st.leftMode === "plain";
+  // Messages view with the left pane decrypted: put the ciphertext on the right, so both stay visible.
+  const swapped = plainLeft && st.view === "split";
+  const wireTitle: Line = [[" ON THE WIRE ", "bold"], ["what Waku nodes relay: ciphertext only", "gray"]];
+  const plainTitle: Line = [[" DECRYPTED ", "bold"], ["what only the agents in the conversation see", "gray"]];
+  const leftTitle: Line = plainLeft ? [...plainTitle, ["  (Ctrl-E: ciphertext)", "gray"]] : [...wireTitle, ["  (Ctrl-E: decrypted)", "gray"]];
   const rightTitle: Line =
     st.view === "board" ? [[" PROJECT BOARD ", "bold"], ["computed from decrypted group history", "gray"]]
     : st.view === "agents" ? [[" AGENTS ", "bold"], ["who is on the team, what each is doing", "gray"]]
-    : [[" DECRYPTED ", "bold"], ["what only the agents in the conversation see", "gray"]];
+    : swapped ? wireTitle : plainTitle;
   out.push(fit(leftTitle, lw, ansi) + fit([["│", "gray"]], 1, ansi) + fit(rightTitle, rw, ansi));
 
   const footer = 3;
@@ -215,7 +222,9 @@ export function renderFrame(st: FrameState, cols: number, rows: number, ansi = t
   );
 
   // Build row blocks from the newest backwards until the body is full.
-  const blocks: Array<{ l: Line[]; r: Line[] }> = visible.map((ev) => ({ l: leftLines(ev, lw), r: rightLines(ev, rw, st) }));
+  const blocks: Array<{ l: Line[]; r: Line[] }> = visible.map((ev) =>
+    swapped ? { l: rightLines(ev, lw, st), r: leftLines(ev, rw) } : { l: plainLeft ? rightLines(ev, lw, st) : leftLines(ev, lw), r: rightLines(ev, rw, st) },
+  );
   const bodyLines: Array<[Line, Line]> = [];
   for (const b of blocks) {
     const n = Math.max(b.l.length, b.r.length);
