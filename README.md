@@ -301,6 +301,7 @@ clients work unchanged.
 
 ```bash
 pnpm tsx examples/a2a-echo-agent.ts               # or your own agent; this one answers "echo: <text>"
+                                                 # (examples/a2a-corpus-agent.ts hands out test inputs)
 pnpm a2a --expose http://localhost:41241 --invite   # prints a code like 7K3Q-9MPA-2HZT-4WEB
 ```
 

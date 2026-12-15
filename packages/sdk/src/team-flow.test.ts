@@ -64,6 +64,7 @@ describe("team file", () => {
     expect(() => parseTeam("agents: { a: { machine: x } }\ntasks: [{ id: x, title: X, dependsOn: [y] }]")).toThrow(/no task "y"/);
     expect(() => parseTeam("agents: { a: { machine: x } }\ntasks: [{ id: x, title: X, dependsOn: [y] }, { id: y, title: Y, dependsOn: [x] }]")).toThrow(/cycle/);
     expect(() => parseTeam("agents: { a: { machine: x, can: [fly] } }")).toThrow(/unknown permission "fly"/);
+    expect(() => parseTeam("agents: { a: { machine: x } }\ntasks: [{ id: x, title: X, notes: hi }]")).toThrow(/tasks.x: unknown key "notes"/);
     expect(() => parseTeam("agents: { a: {} }")).toThrow(/machine is required/);
   });
 });

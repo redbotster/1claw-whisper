@@ -127,7 +127,10 @@ export function renderBoard(b: Board, names: Map<string, string>, presence: Pres
     ...(b.tasks.length
       ? b.tasks.map((t) => {
           const deps = t.blockedBy?.length ? `  BLOCKED by ${t.blockedBy.map(taskName).join(", ")}` : t.dependsOn?.length ? `  after ${t.dependsOn.map(taskName).join(", ")}` : "";
-          return `- [${t.status}] ${t.taskId} "${t.title}" → ${n(t.assignee)}${t.priority && t.priority !== "normal" ? ` (${t.priority})` : ""}  branch ${t.branch ?? "-"}${deps}${t.result ? `  result: ${t.result.summary}${t.result.artifacts?.length ? ` (${t.result.artifacts.map((a) => a.ref).join(", ")})` : ""}` : ""}`;
+          return `- [${t.status}] ${t.taskId} "${t.title}" → ${n(t.assignee)}${t.priority && t.priority !== "normal" ? ` (${t.priority})` : ""}  branch ${t.branch ?? "-"}${deps}${t.result ? `  result: ${t.result.summary}${t.result.artifacts?.length ? ` (${t.result.artifacts.map((a) => a.ref).join(", ")})` : ""}` : ""}${
+            // What to do, for work still ahead (done tasks would only add noise).
+            t.description && !["done", "rejected"].includes(t.status) ? `\n${t.description.trim().split("\n").map((l) => `    ${l}`).join("\n")}` : ""
+          }`;
         })
       : ["(none)"]),
     ...(b.prs.length

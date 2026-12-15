@@ -111,6 +111,8 @@ export function parseTeam(text: string, file = "team.yml"): TeamSpec {
     const t = (v ?? {}) as Record<string, unknown>;
     const id = typeof t.id === "string" ? t.id : `t${i + 1}`;
     if (typeof t.title !== "string") fail(`tasks[${i}] needs a title`);
+    const TASK_KEYS = ["id", "title", "description", "assignee", "files", "priority", "dependsOn"];
+    for (const k of Object.keys(t)) if (!TASK_KEYS.includes(k)) fail(`tasks.${id}: unknown key "${k}" (use ${TASK_KEYS.join(", ")})`);
     if (t.assignee !== undefined && (typeof t.assignee !== "string" || !agents[t.assignee])) fail(`tasks.${id}.assignee "${String(t.assignee)}" is not one of the agents`);
     if (t.priority !== undefined && !["low", "normal", "high", "urgent"].includes(String(t.priority))) fail(`tasks.${id}.priority must be low, normal, high or urgent`);
     tasks.push({
