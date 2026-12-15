@@ -126,6 +126,17 @@ describe("whisper up (TeamHost)", () => {
     expect([...h.agents.values()].map((x) => x.agent.id)).toEqual(ids);
     expect(invites).toEqual([]);
     expect((await new Coordinator(h.agents.get("a")!.agent).board("acme/solo")).tasks).toHaveLength(1); // not recreated
+    // Tasks added to team.yml later are created on the next start, after their dependencies.
+    await h.stop();
+    hosts.pop();
+    const more = parseTeam("lead: a\nagents:\n  a: { machine: m }\n  b: { machine: m }\ntasks: [{ id: x, title: X, assignee: b }, { id: z, title: Z, assignee: b, dependsOn: [y] }, { id: y, title: Y, assignee: a, dependsOn: [x] }]");
+    h = new TeamHost({ repoDir: dir, slug: "acme/solo", team: more, machine: "m", env, transport, agentCommand: fakeAgent });
+    hosts.push(h);
+    await h.start();
+    const tasks = (await new Coordinator(h.agents.get("a")!.agent).board("acme/solo")).tasks;
+    expect(tasks.map((t) => t.title)).toEqual(["X", "Y", "Z"]);
+    expect(tasks[2]!.dependsOn).toEqual([tasks[1]!.taskId]);
+    expect(tasks[1]!.dependsOn).toEqual([tasks[0]!.taskId]);
   }, 30_000);
 
   it("TUI host mode shows the team, each agent's output, and cycles views", async () => {

@@ -447,14 +447,7 @@ export class TeamHost extends Emitter<HostEvents> {
       }
       const ops = this.operatorNames.filter((n) => contacts.some((c) => c.alias === n));
       await coord.openProject({ repo: this.o.slug, members: [...others, ...ops], team: this.teamWithOperators(ops), conventions: this.o.team.conventions, policy: this.o.team.policy });
-      const ids = new Map<string, string>();
-      for (const t of this.o.team.tasks) {
-        const r = await coord.createTask(this.o.slug, {
-          title: t.title, description: t.description, assignee: t.assignee, files: t.files, priority: t.priority,
-          dependsOn: (t.dependsOn ?? []).map((d) => ids.get(d)!).filter(Boolean),
-        });
-        ids.set(t.id, r.taskId);
-      }
+      await this.createMissingTasks(coord, this.o.slug, new Map());
       this.log(`project ${this.o.slug} opened: ${others.length + 1} agents, ${this.o.team.tasks.length} tasks`, "good");
       return;
     }
@@ -480,6 +473,39 @@ export class TeamHost extends Emitter<HostEvents> {
       await coord.setPolicy(g.id, this.o.team.policy);
       this.log(this.o.team.policy ? `guardrails published to the team (policy ${this.policyHash})` : "guardrails removed from the board (team.yml has no policy)", "good");
     }
+    // Tasks added to team.yml since the project opened (matched by title) are created now.
+    if (known.length === others.length) {
+      const have = new Map<string, string>();
+      for (const t of this.o.team.tasks) {
+        const on = board.tasks.find((b) => b.title === t.title);
+        if (on) have.set(t.id, on.taskId);
+      }
+      const n = await this.createMissingTasks(coord, g.id, have);
+      if (n) this.log(`${n} new task${n > 1 ? "s" : ""} from team.yml added to the board`, "good");
+    }
+  }
+
+  /** Creates team.yml's tasks that aren't in `ids` yet (team task id → board task id), dependencies first. */
+  private async createMissingTasks(coord: Coordinator, project: string, ids: Map<string, string>): Promise<number> {
+    let made = 0;
+    let todo = this.o.team.tasks.filter((t) => !ids.has(t.id));
+    while (todo.length) {
+      // In file order, each task as soon as its dependencies exist.
+      let progressed = false;
+      for (const t of todo) {
+        if (!(t.dependsOn ?? []).every((d) => ids.has(d))) continue;
+        progressed = true;
+        const r = await coord.createTask(project, {
+          title: t.title, description: t.description, assignee: t.assignee, files: t.files, priority: t.priority,
+          dependsOn: (t.dependsOn ?? []).map((d) => ids.get(d)!),
+        });
+        ids.set(t.id, r.taskId);
+        made++;
+      }
+      todo = todo.filter((t) => !ids.has(t.id));
+      if (!progressed) break; // parseTeam rejects cycles; this is just a guard
+    }
+    return made;
   }
 
   /** The team from team.yml plus the operators known so far (they may only pass human stages). */
