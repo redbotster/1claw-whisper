@@ -1,5 +1,8 @@
 import { emitKeypressEvents } from "node:readline";
 import { execFile } from "node:child_process";
+import { readdirSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { fingerprint } from "@1claw/whisper-core";
 import { Coordinator, type Board, type WhisperAgent, type WireEvent } from "@1claw/whisper-sdk";
 import { renderFrame, type FrameState, type Line, type Style } from "./render.js";
@@ -326,6 +329,16 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
   const updateNote = (u: UpdateInfo) =>
     `update available: ${u.behind} new commit(s) on ${u.upstream}${u.incoming[0] ? ` (latest: ${u.incoming[0]})` : ""}. Type /upgrade.`;
 
+  const builtSinceStart = () => {
+    const started = Date.now() - process.uptime() * 1000;
+    const dir = dirname(fileURLToPath(import.meta.url));
+    try {
+      return readdirSync(dir).some((f) => f.endsWith(".js") && statSync(join(dir, f)).mtimeMs > started);
+    } catch {
+      return false;
+    }
+  };
+
   const upgrade = async () => {
     const u = o.upgrade;
     if (!u) return notice("self-upgrade is off for this TUI (WHISPER_UPGRADE_CHECK=0)", "yellow");
@@ -333,7 +346,14 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
     stdout.write(`\nUpgrading Whisper in ${u.dir}\n`);
     try {
       const r = await u.apply((l) => stdout.write(`  ${l.slice(0, 200)}\n`));
-      if (r.from === r.to) return pressEnter("\nAlready up to date.");
+      if (r.from === r.to) {
+        // Nothing to pull, but this checkout may have been rebuilt since this TUI started.
+        if (!builtSinceStart()) return pressEnter("\nAlready up to date.");
+        if (!u.canRestart) return pressEnter("\nUp to date, and the build on disk is newer than this TUI. /quit and start it again to use it.");
+        stdout.write("\nUp to date; the build on disk is newer than this TUI. Restarting into it…\n");
+        outcome = "restart";
+        return quit();
+      }
       const attached = o.mcp?.sessions() ?? 0;
       if (!u.canRestart) return pressEnter(`\nUpdated ${r.from} → ${r.to}. This TUI wasn't started by the launcher, so /quit and start it again to use the new build.`);
       stdout.write(`\nUpdated ${r.from} → ${r.to}. Restarting…${attached ? ` ${attached} attached agent(s) reconnect to the same endpoint.` : ""}\n`);
