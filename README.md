@@ -77,6 +77,12 @@ tasks assigned to you, claim, branch, open PRs, review the others' PRs.
 `claude mcp add …` command. The URL and token stay the same across TUI restarts. Start a *new*
 `claude` session afterwards, because MCP tools load at startup.
 
+**Upgrading.** The TUI checks for new commits when it starts and every 30 minutes, and says
+"update available". Type `/upgrade` to fast-forward your checkout, run `pnpm install` and `pnpm build`,
+and restart in place with the same identity, contacts and MCP endpoint. If the build fails, the
+checkout is rolled back and the TUI keeps running. It refuses local changes or unpushed commits.
+`WHISPER_UPGRADE_CHECK=0` turns it off. (TUIs started before this feature need one manual restart.)
+
 **Without agents**, you can drive a project from the TUIs: `/project you/your-repo desktop`, then
 `/task Add login`, `/accept T-…`, `/claim src/auth/` (the other side's overlapping claim is refused)
 and `/done T-… PR https://github.com/you/your-repo/pull/1`. Tab shows the board.
