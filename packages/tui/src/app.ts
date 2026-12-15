@@ -22,7 +22,9 @@ const HELP = [
   "/done <taskId> <summary>   complete a task (add a PR URL in the summary)",
   "/mcp                       connect a coding agent (Claude Code etc.) to this identity",
   "/raw                       also show other agents' traffic in our shared inbox bucket",
-  "/upgrade                   pull the latest Whisper, rebuild, and restart in place (identity and contacts kept)",
+  "/upgrade [force]           pull the latest Whisper, rebuild, and restart in place (identity and contacts kept);",
+  "                           force: rebuild and restart even with nothing to pull or with local changes (left alone)",
+  "/restart                   restart into the build on disk (agents resume where they were)",
   "/quit",
 ];
 
@@ -58,7 +60,7 @@ export interface TuiOptions {
   upgrade?: {
     dir: string;
     check: () => Promise<UpdateInfo | undefined>;
-    apply: (onLine: (text: string) => void) => Promise<{ from: string; to: string }>;
+    apply: (onLine: (text: string) => void, force?: boolean) => Promise<{ from: string; to: string; rebuilt?: boolean }>;
     /** True when a supervisor will start the new build after we exit. */
     canRestart: boolean;
   };
@@ -339,13 +341,22 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
     }
   };
 
-  const upgrade = async () => {
+  const restart = (why: string) => {
+    if (!o.upgrade?.canRestart) return pressEnter(`\n${why} This TUI wasn't started by the launcher, so /quit and start it again.`);
+    const attached = o.mcp?.sessions() ?? 0;
+    stdout.write(`\n${why} Restarting…${attached ? ` ${attached} attached agent(s) reconnect to the same endpoint.` : ""}\n`);
+    outcome = "restart";
+    quit();
+  };
+
+  const upgrade = async (force = false) => {
     const u = o.upgrade;
     if (!u) return notice("self-upgrade is off for this TUI (WHISPER_UPGRADE_CHECK=0)", "yellow");
     leaveAlt();
-    stdout.write(`\nUpgrading Whisper in ${u.dir}\n`);
+    stdout.write(`\n${force ? "Force-upgrading" : "Upgrading"} Whisper in ${u.dir}\n`);
     try {
-      const r = await u.apply((l) => stdout.write(`  ${l.slice(0, 200)}\n`));
+      const r = await u.apply((l) => stdout.write(`  ${l.slice(0, 200)}\n`), force);
+      if (r.rebuilt) return restart(r.from === r.to ? `Rebuilt ${r.from}.` : `Updated ${r.from} → ${r.to}.`);
       if (r.from === r.to) {
         // Nothing to pull, but this checkout may have been rebuilt since this TUI started.
         if (!builtSinceStart()) return pressEnter("\nAlready up to date.");
@@ -461,7 +472,11 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
       case "/mcp":
         return showMcp();
       case "/upgrade":
-        return upgrade();
+        if (args[0] && !["force", "--force", "-f"].includes(args[0])) throw new Error("usage: /upgrade [force]");
+        return upgrade(!!args[0]);
+      case "/restart":
+        leaveAlt();
+        return restart("Starting the build on disk.");
       case "/raw":
         st.showNoise = !st.showNoise;
         return notice(st.showNoise ? "showing all traffic, including other agents' messages in our inbox bucket" : "showing our traffic only");

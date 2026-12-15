@@ -200,7 +200,9 @@ identities, contacts and MCP endpoints.
 
 - **From a git checkout:** it fast-forwards the checkout, then runs `pnpm install` and `pnpm build`.
   If the build fails, the checkout is rolled back and the TUI keeps running. It refuses local
-  changes or unpushed commits.
+  changes or unpushed commits; `/upgrade force` instead leaves them alone, skips the pull, rebuilds
+  and restarts. `/upgrade` also restarts when the checkout was rebuilt since the TUI started.
+- **`/restart`** restarts into the build on disk without pulling or building. Agents resume.
 - **From a global npm install:** it runs `npm i -g @1claw/whisper@latest`.
 - **From `npx`:** it tells you to start with `@latest` next time.
 

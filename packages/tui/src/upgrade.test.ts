@@ -60,6 +60,21 @@ describe("self-upgrade", () => {
     await expect(applyUpdate(checkout, log, ok)).rejects.toThrow(/local commit/);
   });
 
+  it("force rebuilds without pulling when there are local changes, and rebuilds when there is nothing to pull", async () => {
+    const { checkout, release } = setup();
+    release("2");
+    writeFileSync(join(checkout, "version.txt"), "mine\n");
+    const r = await applyUpdate(checkout, log, ok, { force: true });
+    expect(r).toMatchObject({ rebuilt: true });
+    expect(r.from).toBe(r.to); // not pulled
+    expect(readFileSync(join(checkout, "built.txt"), "utf8")).toBe("mine\n"); // built what's on disk, changes kept
+    sh(checkout, "checkout", "--", "version.txt");
+    await applyUpdate(checkout, log, ok); // normal: pulls v2
+    writeFileSync(join(checkout, "built.txt"), "stale");
+    expect(await applyUpdate(checkout, log, ok, { force: true })).toMatchObject({ rebuilt: true });
+    expect(readFileSync(join(checkout, "built.txt"), "utf8")).toBe("2\n");
+  });
+
   it("rolls back to the old commit when the build fails", async () => {
     const { checkout, release } = setup();
     const before = sh(checkout, "rev-parse", "HEAD");
