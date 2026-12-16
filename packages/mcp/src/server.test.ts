@@ -90,4 +90,23 @@ describe("MCP server", () => {
     expect(board).toMatch(/## Active claims\n\(none\)/);
     expect((await call("whisper_claim", { project: "acme/widget", paths: ["src/auth/oauth.ts"] })).isError).toBe(false);
   });
+
+  it("shows the open questions before a second one goes to a person", async () => {
+    const { peer, call, me } = await setup();
+    await call("whisper_add_contact", { card: peer.cardString, alias: "grok" });
+    await peer.addContact(me.cardString);
+    const joined = new Promise((r) => peer.once("group", r));
+    await call("whisper_project_open", { repo: "acme/widget", members: ["grok"] });
+    await joined;
+    const settle = () => new Promise((r) => setTimeout(r, 50));
+    await new Coordinator(peer).ask("acme/widget", { question: "Is a lone U+FE0F a word?" });
+    await settle();
+    const first = await call("whisper_ask_human", { project: "acme/widget", question: "Should variation selectors count as tokens?" });
+    expect(first.text).toContain("Not asked yet");
+    expect(first.text).toContain("Is a lone U+FE0F a word?");
+    expect((await new Coordinator(me).board("acme/widget")).decisions).toHaveLength(1);
+    const second = await call("whisper_ask_human", { project: "acme/widget", question: "Should variation selectors count as tokens?", different: true });
+    expect(second.text).toMatch(/^Asked/);
+    expect((await new Coordinator(me).board("acme/widget")).decisions).toHaveLength(2);
+  });
 });

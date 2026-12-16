@@ -463,12 +463,25 @@ export function createMcpServer(agent: WhisperAgent): McpServer {
         options: z.array(z.string().max(300)).max(8).optional(),
         taskId: z.string().optional(),
         pr: z.number().int().positive().optional(),
+        different: z
+          .boolean()
+          .optional()
+          .describe("Set true after reading the open questions this tool returned, if yours is not one of them."),
       },
     },
     guard(async (a) => {
       const board = await coord.board(a.project);
       const same = board.decisions.find((d) => d.question.trim().toLowerCase() === a.question.trim().toLowerCase());
       if (same) return ok(same.answer ? `Already decided (${same.decisionId}): ${same.answer}` : `Already asked (${same.decisionId}); waiting for a person.`);
+      // A teammate may have asked the same thing in other words: show the open questions first.
+      const open = board.decisions.filter((d) => !d.answer);
+      if (open.length && !a.different) {
+        const name = (id: string) => board.project?.team?.[id]?.name ?? id.slice(0, 10);
+        return ok(
+          `Not asked yet. These questions are already waiting for a person:\n${open.map((d) => `- ${d.decisionId} (from ${name(d.askedBy)}): ${d.question}`).join("\n")}\n` +
+            `If one of them is yours, don't ask again: whisper_wait_for returns decision_answered for every answer, and you can say on the board that you need it too. If yours is a different question, call whisper_ask_human again with different: true.`,
+        );
+      }
       const id = await coord.ask(a.project, { question: a.question, context: a.context, options: a.options, taskId: a.taskId, pr: a.pr });
       return ok(`Asked (${id}). A person decides in their TUI; whisper_wait_for returns decision_answered when they do. Carry on with other work.`);
     }),
