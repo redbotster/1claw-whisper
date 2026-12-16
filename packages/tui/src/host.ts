@@ -10,14 +10,16 @@ import { execFile } from "node:child_process";
 import { decodeCard, encodeCard, TransportHub, type ContactCard, type Transport } from "@1claw/whisper-core";
 import { bridgeFor, type A2ABridge, type A2ACall } from "@1claw/whisper-a2a";
 import {
-  a2aOn, acceptInvite, agentFromEnv, agentsOn, briefFor, Coordinator, createInvite, Emitter, machinesOf, mergeQueue, operatorName, parseTeam, policyHash, resumeInvites, teamByName,
-  type Board, type BoardDecision, type GroupInfo, type PresenceEntry, type StoredMessage, type TeamA2ASpec, type TeamByName, type TeamSpec, type WhisperAgent,
+  a2aOn, acceptInvite, agentFromEnv, agentsOn, briefFor, confirmMethods, Coordinator, createInvite, Emitter, machinesOf, mergeQueue, operatorName, parseTeam, policyHash, resumeInvites, teamByName,
+  type Board, type BoardDecision, type BoardPr, type GroupInfo, type HumanAction, type HumanProof, type PasskeyKey, type PresenceEntry, type StoredMessage, type TeamA2ASpec, type TeamByName, type TeamSpec, type WhisperAgent,
 } from "@1claw/whisper-sdk";
 import { agentFiles, claudeSettings, ensureSigningKey, guardStateFor, registerSigningKey, setupWorktreeGit, signingWorks, withQueue, writeJsonAtomic, type AgentFiles } from "./guardrails.js";
 import type { GuardState } from "./guard.js";
 import { logosFromEnv } from "@1claw/whisper-transport-logos";
 import { serveStableMcp, type StableEndpoint } from "./endpoint.js";
 import { runSummary, summaryKey } from "./summary.js";
+import { ConfirmServer, type ConfirmView } from "./confirm.js";
+import { OneClaw, ONECLAW_ENV, oneClawConfig } from "./oneclaw.js";
 
 const run = promisify(execFile);
 
@@ -47,6 +49,24 @@ export interface HostedAgent {
 }
 
 /** A PR waiting for a human's approval in the TUI. */
+/** A human action waiting for the person to confirm it (passkey page or 1Claw). */
+export interface PendingConfirm {
+  id: string;
+  title: string;
+  via: "passkey" | "1claw";
+  /** The passkey page. */
+  url?: string;
+  /** The 1Claw approval, once created. */
+  approvalId?: string;
+  at: number;
+  /** Who asked: the TUI, or a client of the operator's MCP endpoint (an assistant, a script, whisper decide). */
+  from: "tui" | "remote";
+}
+
+/** Environment variables coding agents and service commands never get. */
+const SECRET_ENV = [...ONECLAW_ENV];
+const withoutSecrets = (env: Record<string, string | undefined>) => Object.fromEntries(Object.entries(env).filter(([k]) => !SECRET_ENV.includes(k as never)));
+
 export interface PendingApproval {
   number: number;
   title?: string;
@@ -87,6 +107,10 @@ export interface HostOptions {
   autoStart?: boolean;
   /** Per-agent working trees (git worktrees under .whisper/work/). Default true. */
   worktrees?: boolean;
+  /** Opens a confirmation page for the person. Default: the system browser (WHISPER_NO_BROWSER=1 turns it off). */
+  openBrowser?: false | ((url: string) => void);
+  /** 1Claw approvals client. Default: from ONECLAW_AGENT_API_KEY or ~/.whisper/1claw.json. */
+  oneClaw?: OneClaw;
 }
 
 type HostEvents = {
@@ -133,6 +157,12 @@ export class TeamHost extends Emitter<HostEvents> {
   operator?: WhisperAgent;
   /** MCP for the person's own session, as the operator: whisper_decide, whisper decide. Never given to agents. */
   operatorMcp?: StableEndpoint;
+  /** Human actions waiting for the person's confirmation. */
+  readonly confirmations = new Map<string, PendingConfirm & { cancel: () => void }>();
+  private confirmServer = new ConfirmServer();
+  private oneclaw?: OneClaw;
+  /** This machine's operator passkeys (public keys; the private keys never leave the authenticator). */
+  private localKeys: PasskeyKey[] = [];
   /** The A2A agents this machine serves. */
   readonly services = new Map<string, HostedService>();
   /** Recent A2A calls made or served by this machine's identities, newest last. */
@@ -308,7 +338,7 @@ export class TeamHost extends Emitter<HostEvents> {
     const logDir = join(this.o.repoDir, ".whisper", "logs");
     await mkdir(logDir, { recursive: true });
     const out = createWriteStream(join(logDir, `a2a-${svc.name}.log`), { flags: "a" });
-    const proc = spawn("sh", ["-c", spec.command!], { cwd, env: { ...process.env, ...this.o.env }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const proc = spawn("sh", ["-c", spec.command!], { cwd, env: withoutSecrets({ ...process.env, ...this.o.env }), detached: true, stdio: ["ignore", "pipe", "pipe"] });
     proc.stdout!.pipe(out, { end: false });
     proc.stderr!.pipe(out, { end: false });
     svc.proc = proc;
@@ -454,7 +484,16 @@ export class TeamHost extends Emitter<HostEvents> {
       if (this.o.worktrees !== false) await this.ensureWorktree(h);
       if (this.policyHash) await agent.setPresence({ policy: this.policyHash });
     }
-    this.operatorMcp = await serveStableMcp(this.operator, this.profilePath("operator"));
+    this.localKeys = await readFile(join(this.profilePath("operator"), "passkeys.json"), "utf8").then((t) => JSON.parse(t) as PasskeyKey[]).catch(() => []);
+    const oc = this.o.oneClaw ?? (await oneClawConfig(env, home).then((c) => (c ? new OneClaw(c) : undefined)));
+    this.oneclaw = oc;
+    await this.confirmServer.start();
+    this.operatorMcp = await serveStableMcp(this.operator, this.profilePath("operator"), undefined, {
+      human: {
+        decide: async (_project, ref, answer) => (await this.humanDecide(ref, answer, "remote")).text,
+        approve: async (_project, n, ok, note) => (await this.humanApprove(n, ok, note, "remote")).text,
+      },
+    });
     this.operator.on("group", () => void this.changedSoon());
     this.operator.on("message", () => this.boardChanged());
     await this.startServices(env, home, logger);
@@ -685,6 +724,7 @@ export class TeamHost extends Emitter<HostEvents> {
       }
     });
     await this.wakeAgents(board);
+    await this.publishPasskey(board);
     // The run is over: every task finished, nothing open. Once per state of the board, and only for a run
     // that ended while this host watched (at start the board may be finished only because team.yml's new
     // tasks aren't on it yet).
@@ -740,15 +780,230 @@ export class TeamHost extends Emitter<HostEvents> {
     return (await this.board())?.decisions ?? [];
   }
 
-  /** The person here decides an open question. */
+  /** The person here decides an open question (typed in the TUI). Waits until it is sent, confirmation included. */
   async decide(ref: string, answer: string): Promise<BoardDecision> {
+    return (await this.humanDecide(ref, answer, "tui")).done;
+  }
+
+  /**
+   * Answers a question as this machine's person. From the TUI it is sent at once when the policy accepts the
+   * TUI; otherwise (and always for a remote client: an assistant on the operator's MCP endpoint, whisper decide)
+   * the person confirms first, with a passkey here or in 1Claw. Returns at once with where to confirm.
+   */
+  async humanDecide(ref: string, answer: string, from: "tui" | "remote"): Promise<{ text: string; pending?: PendingConfirm; done: Promise<BoardDecision> }> {
     const op = this.operator;
     if (!op) throw new Error("not started");
     const g = await this.projectGroup(op);
     if (!g) throw new Error("this machine's operator isn't in the project yet");
-    const d = await new Coordinator(op).decide(g.id, ref, answer);
-    this.boardChanged();
-    return d;
+    const r = await this.withConfirmation(from, (proof) => new Coordinator(op).decide(g.id, ref, answer, { proof }));
+    const done = r.done.then((d) => {
+      this.boardChanged();
+      if (r.pending) this.log(`you confirmed: ${d.decisionId} decided "${d.answer}" (${r.pending.via})`, "good");
+      return d;
+    });
+    done.catch((e) => r.pending && this.log(`not sent: ${r.pending.title}: ${(e as Error).message}`, "warn"));
+    const text = r.pending ? this.pendingText(r.pending) : `Decided: ${(await done).answer}. The agent that asked is told, and the answer binds the whole team.`;
+    return { text, pending: r.pending, done };
+  }
+
+  /** The human at this TUI approves (or rejects) a PR's human stage. Waits until it is sent. */
+  async approve(number: number, ok: boolean, note?: string) {
+    return (await this.humanApprove(number, ok, note, "tui")).done;
+  }
+
+  /** Passes (or sends back) a PR's human stage as this machine's person; see humanDecide for how it's confirmed. */
+  async humanApprove(number: number, ok: boolean, note: string | undefined, from: "tui" | "remote") {
+    if (!this.operator) throw new Error("not started");
+    const op = this.operator;
+    const g = await this.projectGroup(op);
+    if (!g) throw new Error("this machine's operator isn't in the project yet (the lead adds it once paired)");
+    const head = await this.prHead(number);
+    const r = await this.withConfirmation(from, (proof) => new Coordinator(op).stageResult(g.id, number, "human", ok, note, { head, proof }), { note });
+    const done = r.done.then((gates) => {
+      this.boardChanged();
+      if (r.pending) this.log(`you confirmed: #${number} ${ok ? "approved" : "sent back"} (${r.pending.via})`, "good");
+      return gates;
+    });
+    done.catch((e) => r.pending && this.log(`not sent: ${r.pending.title}: ${(e as Error).message}`, "warn"));
+    let text: string;
+    if (r.pending) text = this.pendingText(r.pending);
+    else {
+      const open = (await done).filter((x) => !x.ok);
+      text = `#${number} ${ok ? "approved" : "sent back"}. ${open.length ? `Still waiting for: ${open.map((x) => x.detail).join("; ")}` : "All gates passed: ready to merge."}`;
+    }
+    return { text, pending: r.pending, done };
+  }
+
+  private pendingText(p: PendingConfirm) {
+    return p.via === "passkey"
+      ? `Not sent yet. The person confirms it on this machine with their passkey: ${p.url} (opened in their browser). It is sent the moment they do; the TUI and whisper watch show it. Don't ask again.`
+      : `Not sent yet. The person approves it in 1Claw (dashboard or mobile app${p.approvalId ? `, approval ${p.approvalId}` : ""}). It is sent the moment they do. Don't ask again.`;
+  }
+
+  /** The PR's head commit, so the person approves exactly what they saw (gh; undefined if it can't tell). */
+  private async prHead(number: number): Promise<string | undefined> {
+    return promisify(execFile)("gh", ["pr", "view", String(number), "--repo", this.o.slug, "--json", "headRefOid", "-q", ".headRefOid"], { cwd: this.o.repoDir, timeout: 15_000 })
+      .then((r) => r.stdout.trim() || undefined)
+      .catch(() => undefined);
+  }
+
+  /**
+   * Runs `send` with a proof provider. Resolves as soon as it is clear whether the person must confirm
+   * (`pending`) or the action went straight through; `done` settles when it has been sent.
+   */
+  private async withConfirmation<T>(from: "tui" | "remote", send: (proof: (a: HumanAction, ctx: { board: Board; decision?: BoardDecision; pr?: BoardPr }) => Promise<HumanProof | undefined>) => Promise<T>, extra: { note?: string } = {}) {
+    let started!: (p: PendingConfirm | undefined) => void;
+    const startedP = new Promise<PendingConfirm | undefined>((r) => (started = r));
+    const done = send(async (action, ctx) => {
+      const c = this.confirm(action, ctx, from, extra);
+      started(c.pending);
+      return c.proof;
+    });
+    const pending = await Promise.race([startedP, done.then(() => undefined)]);
+    return { pending, done };
+  }
+
+  /** Starts the person's confirmation of `action`, or says none is needed (the TUI, when the policy accepts it). */
+  private confirm(action: HumanAction, ctx: { board: Board; decision?: BoardDecision; pr?: BoardPr }, from: "tui" | "remote", extra: { note?: string; only?: "passkey" } = {}): { pending?: PendingConfirm; proof: Promise<HumanProof | undefined> } {
+    const methods = extra.only ? [extra.only] : confirmMethods(this.o.team.policy);
+    if (from === "tui" && methods.includes("tui") && !extra.only) return { proof: Promise.resolve(undefined) };
+    const keys = ctx.board.operatorKeys[this.operator!.id] ?? [];
+    const usePasskey = methods.includes("passkey") && keys.length > 0;
+    const use1claw = !usePasskey && methods.includes("1claw") && !!this.oneclaw;
+    if (!usePasskey && !use1claw) {
+      const ways = [methods.includes("passkey") && "a passkey (/passkey add in the TUI)", methods.includes("1claw") && "1Claw (set ONECLAW_AGENT_API_KEY for whisper up)"].filter(Boolean).join(" or ");
+      throw new Error(
+        from === "remote"
+          ? `this needs the person's confirmation, and none is set up on ${this.o.machine}: ${ways ? `set up ${ways}, or ` : ""}${methods.includes("tui") ? "do it in the whisper up TUI" : "change policy.confirm"}`
+          : `the team's policy (confirm: ${methods.join(", ")}) needs ${ways || "a confirmation this machine can't give"}`,
+      );
+    }
+    const view = this.viewFor(action, ctx, extra.note);
+    let pending: PendingConfirm;
+    let proof: Promise<HumanProof>;
+    let cancel: () => void;
+    if (usePasskey) {
+      const r = this.confirmServer.assert(action, keys, view);
+      pending = { id: r.token, title: view.title, via: "passkey", url: r.url, at: Date.now(), from };
+      proof = r.done;
+      cancel = () => this.confirmServer.cancel(r.token);
+      this.openBrowser(r.url);
+      this.log(`confirm with your passkey: ${view.title} → ${r.url}`, "warn");
+    } else {
+      const r = this.oneclaw!.request({ action, view, repo: this.o.slug });
+      pending = { id: `1claw-${Date.now().toString(36)}`, title: view.title, via: "1claw", at: Date.now(), from };
+      void r.id.then((id) => {
+        pending.approvalId = id;
+        this.log(`approve it in 1Claw: ${view.title} (approval ${id})`, "warn");
+        this.changed();
+      }, (e) => this.log(`1Claw: ${(e as Error).message}`, "bad"));
+      proof = r.done;
+      cancel = () => void r.cancel();
+    }
+    this.confirmations.set(pending.id, Object.assign(pending, { cancel })); // the same object: approvalId lands later
+    const settle = () => {
+      this.confirmations.delete(pending.id);
+      this.changed();
+    };
+    proof.then(settle, settle);
+    this.changed();
+    return { pending, proof };
+  }
+
+  /** Cancels a pending confirmation (nothing is sent). */
+  cancelConfirmation(id: string) {
+    this.confirmations.get(id)?.cancel();
+  }
+
+  private openBrowser(url: string) {
+    if (this.o.openBrowser === false || (this.o.env ?? process.env).WHISPER_NO_BROWSER === "1") return;
+    if (typeof this.o.openBrowser === "function") return this.o.openBrowser(url);
+    const [cmd, args] = process.platform === "darwin" ? ["open", [url]] : process.platform === "win32" ? ["cmd", ["/c", "start", "", url]] : ["xdg-open", [url]];
+    const p = spawn(cmd as string, args as string[], { stdio: "ignore", detached: true });
+    p.on("error", () => undefined);
+    p.unref();
+  }
+
+  /** What the person reads before confirming: from the board, never from the client that asked. */
+  private viewFor(action: HumanAction, ctx: { board: Board; decision?: BoardDecision; pr?: BoardPr }, note?: string): ConfirmView {
+    const name = (id?: string) => (id ? (ctx.board.project?.team?.[id]?.name ?? id.slice(0, 10)) : "?");
+    if (action.kind === "decide") {
+      const d = ctx.decision ?? ctx.board.decisions.find((x) => x.decisionId === action.decisionId);
+      return {
+        title: `Answer ${name(d?.askedBy)}'s question`,
+        lines: [d?.question ?? action.decisionId, `Your answer: ${action.answer}`, "It binds the whole team."],
+        fields: [["Project", this.o.slug], ["Asked by", name(d?.askedBy)], ["Question", action.decisionId], ...(d?.context ? [["Context", d.context.slice(0, 600)] as [string, string]] : [])],
+      };
+    }
+    if (action.kind === "stage") {
+      const pr = ctx.pr ?? ctx.board.prs.find((p) => p.number === action.number);
+      const reviews = (pr?.reviews ?? []).map((r) => `${name(r.by)}: ${r.verdict}${r.evidence?.length ? ` (ran ${r.evidence.map((e) => `${e.command} ${e.ok ? "✓" : "✗"}`).join(", ")})` : ""}`);
+      return {
+        title: `${action.ok ? "Approve" : "Send back"} PR #${action.number}${pr?.title ? `: ${pr.title}` : ""}`,
+        lines: [action.ok ? "This passes the PR's human stage. The lead merges it once every other gate passes." : `This sends it back to ${name(pr?.author)}${note ? `: ${note}` : ""}.`],
+        fields: [
+          ["Project", this.o.slug], ["Author", name(pr?.author)], ...(pr?.branch ? [["Branch", pr.branch] as [string, string]] : []),
+          ["Head commit", action.head ?? "unknown (gh couldn't tell)"], ...(pr?.files?.length ? [["Files", pr.files.slice(0, 15).join(", ") + (pr.files.length > 15 ? ` and ${pr.files.length - 15} more` : "")] as [string, string]] : []),
+          ...(reviews.length ? [["Reviews", reviews.join("; ")] as [string, string]] : []), ...(pr?.url ? [["Link", pr.url] as [string, string]] : []),
+        ],
+      };
+    }
+    return { title: `Add a passkey for ${operatorName(this.o.machine)}`, lines: ["Confirm with a passkey you already registered, so the new one is trusted too."], fields: [["Project", this.o.slug], ["New passkey", action.credentialId.slice(0, 16)]] };
+  }
+
+  private publishing = false;
+  /** A passkey made for another project (or before this board existed) is published here as this operator's first. */
+  private async publishPasskey(board: Board) {
+    const op = this.operator;
+    if (!op || this.publishing || !this.localKeys.length || !board.project?.team?.[op.id]?.operator || board.operatorKeys[op.id]?.length) return;
+    this.publishing = true;
+    try {
+      await new Coordinator(op).addPasskey(board.groupId, this.localKeys[0]!);
+      this.log(`your passkey ${this.localKeys[0]!.credentialId.slice(0, 12)} is on the board: every machine checks your confirmations against it`, "good");
+    } catch (e) {
+      this.log(`couldn't publish your passkey: ${(e as Error).message}`, "warn");
+    } finally {
+      this.publishing = false;
+    }
+  }
+
+  /** This machine's passkeys: on this machine, and on the board (what every machine checks against). */
+  async passkeys(): Promise<{ local: PasskeyKey[]; board: PasskeyKey[] }> {
+    const board = await this.board();
+    return { local: this.localKeys, board: (this.operator && board?.operatorKeys[this.operator.id]) || [] };
+  }
+
+  /**
+   * The person creates a passkey for this machine's operator (only from the TUI: a remote client can't start it).
+   * The first one is published as is; a later one is confirmed with one already on the board.
+   */
+  async addPasskey(): Promise<{ url: string; done: Promise<PasskeyKey> }> {
+    const op = this.operator;
+    if (!op) throw new Error("not started");
+    const g = await this.projectGroup(op);
+    if (!g) throw new Error("this machine's operator isn't in the project yet");
+    const r = this.confirmServer.register({ id: op.id, name: `${operatorName(this.o.machine)} · ${this.o.slug}` }, {
+      title: `Create a passkey for ${operatorName(this.o.machine)}`,
+      lines: [`Whisper uses it to check that you, not an assistant or agent, confirmed answers and approvals in ${this.o.slug}.`],
+      fields: [["Machine", this.o.machine], ["Identity", op.id.slice(0, 16)]],
+    });
+    this.openBrowser(r.url);
+    const done = r.done.then(async (key) => {
+      const coord = new Coordinator(op);
+      await coord.addPasskey(g.id, key, {
+        proof: async (action, ctx) => {
+          const c = this.confirm(action, ctx, "tui", { only: "passkey" });
+          return c.proof;
+        },
+      });
+      this.localKeys = [...this.localKeys.filter((k) => k.credentialId !== key.credentialId), key];
+      await writeJsonAtomic(join(this.profilePath("operator"), "passkeys.json"), this.localKeys);
+      this.log(`passkey ${key.credentialId.slice(0, 12)} registered: confirmations from ${operatorName(this.o.machine)} are checked against it on every machine`, "good");
+      this.boardChanged();
+      return key;
+    });
+    done.catch((e) => this.log(`no passkey added: ${(e as Error).message}`, "warn"));
+    return { url: r.url, done };
   }
 
   /** The person here reopens a task (by id or team.yml key), and with dependents what depends on it. */
@@ -802,15 +1057,6 @@ export class TeamHost extends Emitter<HostEvents> {
       .map((q) => ({ number: q.pr.number, title: q.pr.title, url: q.pr.url, author: name(q.pr.author), also: q.gates.filter((x) => !x.ok && x.gate !== "human").map((x) => x.detail) }));
   }
 
-  /** The human at this TUI approves (or rejects) a PR's human stage. */
-  async approve(number: number, ok: boolean, note?: string) {
-    if (!this.operator) throw new Error("not started");
-    const g = await this.projectGroup(this.operator);
-    if (!g) throw new Error("this machine's operator isn't in the project yet (the lead adds it once paired)");
-    const gates = await new Coordinator(this.operator).stageResult(g.id, number, "human", ok, note);
-    this.boardChanged();
-    return gates;
-  }
 
   /** Machines whose agents report a different policy than this one. */
   async policyDrift(): Promise<Array<{ name: string; policy: string }>> {
@@ -1017,7 +1263,7 @@ export class TeamHost extends Emitter<HostEvents> {
     if (!h) throw new Error(`no local agent "${name}" (here: ${this.local.join(", ")})`);
     if (h.proc) throw new Error(`${name} is already running`);
     if (!(await this.projectGroup(h.agent))) throw new Error(`${name} isn't in the project yet`);
-    const env = { ...process.env, ...this.o.env };
+    const env = withoutSecrets({ ...process.env, ...this.o.env });
     let brief = briefFor(this.o.team, name, { repo: this.o.slug });
     if (resume || h.restarts > 0) brief += "\n\nYou were restarted. Resume: re-read whisper_board and git/PR state before doing anything again.";
     const logDir = join(this.o.repoDir, ".whisper", "logs");
@@ -1165,6 +1411,8 @@ export class TeamHost extends Emitter<HostEvents> {
       await h.agent.stop().catch(() => {});
     }
     await this.operatorMcp?.close().catch(() => {});
+    for (const c of this.confirmations.values()) c.cancel();
+    await this.confirmServer.stop();
     await this.operator?.stop().catch(() => {});
     clearInterval(this.upstreamTimer);
     for (const s of this.services.values()) {

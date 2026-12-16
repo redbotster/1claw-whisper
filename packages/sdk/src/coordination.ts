@@ -1,6 +1,7 @@
 import { randomBytes, toB64u, WhisperError } from "@1claw/whisper-core";
 import type { GroupInfo, StoredMessage, WhisperAgent } from "./agent.js";
-import { branchFor, globMatch, type StageSpec, type TeamPolicy } from "./policy.js";
+import { branchFor, confirmMethods, globMatch, type StageSpec, type TeamPolicy } from "./policy.js";
+import { checkHumanProof, readPasskeyKey, readProof, type ConfirmMethod, type HumanAction, type HumanProof, type PasskeyKey } from "./human.js";
 import { MessageTypes, type TaskArtifact, type TaskRequestBody, type TaskResultBody, type TaskStatus, type TaskUpdateBody } from "./protocol.js";
 
 /**
@@ -31,6 +32,8 @@ export const CoordinationTypes = {
   DecisionAsk: "decision.ask",
   /** A person at a TUI decides. The answer binds the whole team. */
   DecisionAnswer: "decision.answer",
+  /** An operator registers a passkey: the public key every board checks its confirmations against. */
+  OperatorKey: "operator.key",
 } as const;
 
 /** What a team member may do beyond the basics (claim their own paths, work their tasks, comment). */
@@ -93,6 +96,19 @@ export interface StageResultBody {
   stage: StageName;
   ok: boolean;
   summary?: string;
+  /** The PR head commit the person approved (human stage). */
+  head?: string;
+  /** The person's confirmation (human stage), when the policy asks for one. */
+  proof?: HumanProof;
+}
+
+/** Gets a person's confirmation of `action` (a passkey touch, a 1Claw approval); undefined sends without one. */
+export type ProofProvider = (action: HumanAction, ctx: { board: Board; decision?: BoardDecision; pr?: BoardPr }) => Promise<HumanProof | undefined>;
+
+export interface OperatorKeyBody {
+  key: PasskeyKey;
+  /** Signed by one of the operator's existing passkeys: needed for every key after the first. */
+  proof?: HumanProof;
 }
 
 export interface ReviewRequestedBody {
@@ -137,6 +153,8 @@ export interface DecisionAnswerBody {
   answer: string;
   /** Index into the question's options, when the answer picked one. */
   option?: number;
+  /** The person's confirmation, when the policy asks for one. */
+  proof?: HumanProof;
 }
 
 export interface BoardDecision extends DecisionAskBody {
@@ -146,6 +164,8 @@ export interface BoardDecision extends DecisionAskBody {
   option?: number;
   answeredBy?: string;
   answeredAt?: number;
+  /** How the person confirmed the answer. */
+  answeredVia?: ConfirmMethod;
 }
 
 export interface PrMergedBody {
@@ -209,7 +229,7 @@ export interface BoardPr {
   deletions?: number;
   /** When the PR was last (re)announced: reviews and stages older than this are stale. */
   pushedAt: number;
-  stages: Array<{ stage: StageName; by: string; at: number; ok: boolean; summary?: string }>;
+  stages: Array<{ stage: StageName; by: string; at: number; ok: boolean; summary?: string; head?: string; via?: ConfirmMethod }>;
 }
 
 /** One gate a PR must pass before it merges, in policy order. */
@@ -257,6 +277,8 @@ export interface Board {
   activity: Array<{ at: number; by: string; type: string; summary: string }>;
   /** Questions for a person, open and answered, oldest first. Answers bind the team. */
   decisions: BoardDecision[];
+  /** Each operator's registered passkeys (agent id → keys). */
+  operatorKeys: Record<string, PasskeyKey[]>;
 }
 
 /** Whether `agentId` may do `perm` on this board. Without a team, everyone may do everything. */
@@ -405,7 +427,7 @@ const order = (a: { at: number; messageId: string }, b: { at: number; messageId:
 
 /** Folds group history into a board. Pure: same messages in, same board out. */
 export function foldBoard(group: GroupInfo, history: StoredMessage[], now = Date.now()): Board {
-  const board: Board = { groupId: group.id, name: group.name, members: group.members, tasks: [], claims: [], superseded: [], prs: [], rejected: [], violations: [], activity: [], decisions: [] };
+  const board: Board = { groupId: group.id, name: group.name, members: group.members, tasks: [], claims: [], superseded: [], prs: [], rejected: [], violations: [], activity: [], decisions: [], operatorKeys: {} };
   const decisions = new Map<string, BoardDecision>();
   const prs = new Map<number, BoardPr>();
   let owner: string | undefined;
@@ -583,7 +605,17 @@ export function foldBoard(group: GroupInfo, history: StoredMessage[], now = Date
           reject(s, `operators only approve the human stage`);
           break;
         }
-        pr.stages.push({ stage: b.stage, by: m.from, at: m.ts, ok: b.ok, summary: typeof b.summary === "string" ? b.summary.slice(0, 500) : undefined });
+        let via: ConfirmMethod | undefined;
+        const head = typeof b.head === "string" ? b.head.slice(0, 64) : undefined;
+        if (b.stage === "human") {
+          const c = checkHumanProof({ confirm: confirmMethods(board.project?.policy), keys: board.operatorKeys[m.from] ?? [], action: { kind: "stage", group: group.id, number: b.number, ok: b.ok, head }, proof: readProof(b.proof) });
+          if (!c.ok) {
+            reject(s, `#${b.number} human stage ignored: ${c.reason}`);
+            break;
+          }
+          via = c.via;
+        }
+        pr.stages.push({ stage: b.stage, by: m.from, at: m.ts, ok: b.ok, summary: typeof b.summary === "string" ? b.summary.slice(0, 500) : undefined, ...(head ? { head } : {}), ...(via ? { via } : {}) });
         pr.updatedAt = m.ts;
         act(s, `#${b.number} ${b.stage} ${b.ok ? "passed" : "failed"}${b.summary ? `: ${b.summary}` : ""}`);
         break;
@@ -621,6 +653,28 @@ export function foldBoard(group: GroupInfo, history: StoredMessage[], now = Date
         act(s, `asks a person (${b.decisionId}): ${b.question.slice(0, 120)}`);
         break;
       }
+      case CoordinationTypes.OperatorKey: {
+        const b = body as unknown as OperatorKeyBody;
+        const key = readPasskeyKey(b?.key);
+        if (!key) break;
+        if (!board.project?.team?.[m.from]?.operator) {
+          reject(s, "only a person's operator identity registers passkeys");
+          break;
+        }
+        const mine = (board.operatorKeys[m.from] ??= []);
+        if (mine.some((k) => k.credentialId === key.credentialId)) break;
+        // The first key is taken on trust (and shown to everyone); every later one is signed by an earlier one.
+        if (mine.length) {
+          const c = checkHumanProof({ confirm: ["passkey"], keys: mine, action: { kind: "addkey", group: group.id, credentialId: key.credentialId, publicKey: key.publicKey }, proof: readProof(b.proof) });
+          if (!c.ok) {
+            reject(s, `passkey not added: ${c.reason} (a new passkey must be confirmed with one already registered)`);
+            break;
+          }
+        }
+        mine.push(key);
+        act(s, `registered a passkey${key.label ? ` (${key.label.slice(0, 60)})` : ""}: ${key.credentialId.slice(0, 12)}`);
+        break;
+      }
       case CoordinationTypes.DecisionAnswer: {
         const b = body as unknown as DecisionAnswerBody;
         const d = decisions.get(b.decisionId);
@@ -632,7 +686,17 @@ export function foldBoard(group: GroupInfo, history: StoredMessage[], now = Date
           reject(s, `only a person at a TUI can decide ${b.decisionId}`);
           break;
         }
-        Object.assign(d, { answer: b.answer.slice(0, 2000), option: Number.isInteger(b.option) ? b.option : undefined, answeredBy: m.from, answeredAt: m.ts });
+        const answer = b.answer.slice(0, 2000);
+        let answeredVia: ConfirmMethod | undefined;
+        if (hasOperators) {
+          const c = checkHumanProof({ confirm: confirmMethods(board.project?.policy), keys: board.operatorKeys[m.from] ?? [], action: { kind: "decide", group: group.id, decisionId: b.decisionId, answer }, proof: readProof(b.proof) });
+          if (!c.ok) {
+            reject(s, `answer to ${b.decisionId} ignored: ${c.reason}`);
+            break;
+          }
+          answeredVia = c.via;
+        }
+        Object.assign(d, { answer, option: Number.isInteger(b.option) ? b.option : undefined, answeredBy: m.from, answeredAt: m.ts, ...(answeredVia ? { answeredVia } : {}) });
         act(s, `decided ${b.decisionId}: ${b.answer.slice(0, 120)}`);
         break;
       }
@@ -841,7 +905,7 @@ export class Coordinator {
   }
 
   /** Decides an open question (a person at a TUI). `ref` is the decision id or its number on the board (1 = oldest). */
-  async decide(projectRef: string, ref: string, answer: string): Promise<BoardDecision> {
+  async decide(projectRef: string, ref: string, answer: string, o: { proof?: ProofProvider } = {}): Promise<BoardDecision> {
     const g = await this.group(projectRef);
     const board = await this.board(g.id);
     const d = board.decisions.find((x) => x.decisionId === ref) ?? (/^\d+$/.test(ref) ? board.decisions[Number(ref) - 1] : undefined);
@@ -856,9 +920,21 @@ export class Coordinator {
       const i = /\d/.test(pick[1]!) ? Number(pick[1]) - 1 : pick[1]!.toLowerCase().charCodeAt(0) - 97;
       if (d.options[i] !== undefined) option = i;
     }
-    const text = option !== undefined ? d.options![option]! : answer.trim();
-    await this.agent.sendGroup<DecisionAnswerBody>(g.id, CoordinationTypes.DecisionAnswer, { decisionId: d.decisionId, answer: text, ...(option !== undefined ? { option } : {}) }, d.taskId ? { thread: d.taskId } : {});
+    const text = (option !== undefined ? d.options![option]! : answer.trim()).slice(0, 2000);
+    if (d.answer) throw new WhisperError("MALFORMED", `${d.decisionId} is already decided: ${d.answer}`);
+    const proof = await o.proof?.({ kind: "decide", group: g.id, decisionId: d.decisionId, answer: text }, { board, decision: d });
+    await this.agent.sendGroup<DecisionAnswerBody>(g.id, CoordinationTypes.DecisionAnswer, { decisionId: d.decisionId, answer: text, ...(option !== undefined ? { option } : {}), ...(proof ? { proof } : {}) }, d.taskId ? { thread: d.taskId } : {});
     return { ...d, answer: text, option, answeredBy: me, answeredAt: Date.now() };
+  }
+
+  /** Registers one of this operator's passkeys on the board. After the first, `proof` must come from an earlier key. */
+  async addPasskey(projectRef: string, key: PasskeyKey, o: { proof?: ProofProvider } = {}) {
+    const g = await this.group(projectRef);
+    const board = await this.board(g.id);
+    if (!board.project?.team?.[this.agent.id]?.operator) throw new WhisperError("NOT_AN_ADMIN", "only a person's operator identity registers passkeys");
+    if ((board.operatorKeys[this.agent.id] ?? []).some((k) => k.credentialId === key.credentialId)) return;
+    const proof = (board.operatorKeys[this.agent.id] ?? []).length ? await o.proof?.({ kind: "addkey", group: g.id, credentialId: key.credentialId, publicKey: key.publicKey }, { board }) : undefined;
+    await this.agent.sendGroup<OperatorKeyBody>(g.id, CoordinationTypes.OperatorKey, { key, ...(proof ? { proof } : {}) });
   }
 
   async completeTask(projectRef: string, taskId: string, r: { ok: boolean; summary: string; artifacts?: TaskArtifact[] }) {
@@ -922,7 +998,7 @@ export class Coordinator {
   }
 
   /** Reports a policy stage for a PR: checks (anyone on the team), qa (the named QA agent), human (operators). */
-  async stageResult(projectRef: string, number: number, stage: StageName, ok: boolean, summary?: string) {
+  async stageResult(projectRef: string, number: number, stage: StageName, ok: boolean, summary?: string, o: { head?: string; proof?: ProofProvider } = {}) {
     const g = await this.group(projectRef);
     const board = await this.board(g.id);
     const pr = board.prs.find((p) => p.number === number);
@@ -934,7 +1010,8 @@ export class Coordinator {
       const qa = board.project?.policy?.stages.find((x) => x.kind === "qa") as { by: string } | undefined;
       if (qa && me?.name !== qa.by) throw new WhisperError("NOT_AN_ADMIN", `only ${qa.by} signs off QA`);
     }
-    await this.agent.sendGroup<StageResultBody>(g.id, CoordinationTypes.StageResult, { number, stage, ok, summary }, pr.taskId ? { thread: pr.taskId } : {});
+    const proof = stage === "human" ? await o.proof?.({ kind: "stage", group: g.id, number, ok, head: o.head }, { board, pr }) : undefined;
+    await this.agent.sendGroup<StageResultBody>(g.id, CoordinationTypes.StageResult, { number, stage, ok, summary, ...(o.head ? { head: o.head } : {}), ...(proof ? { proof } : {}) }, pr.taskId ? { thread: pr.taskId } : {});
     return prGates(await this.board(g.id), (await this.board(g.id)).prs.find((p) => p.number === number)!);
   }
 

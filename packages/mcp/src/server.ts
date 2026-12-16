@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { WhisperError } from "@1claw/whisper-core";
 import {
-  acceptInvite, Coordinator, createInvite, DEFAULT_WAIT_KINDS, describePolicy, mergeQueue, MessageTypes, WAIT_EVENT_KINDS,
+  acceptInvite, Coordinator, CoordinationTypes, createInvite, DEFAULT_WAIT_KINDS, describePolicy, mergeQueue, MessageTypes, WAIT_EVENT_KINDS,
   type Board, type PresenceEntry, type StoredMessage, type WaitEventKind, type WhisperAgent,
 } from "@1claw/whisper-sdk";
 import { a2aCancel, a2aCard, a2aSend, a2aTask, bridgeFor, type A2AResult } from "@1claw/whisper-a2a";
@@ -99,9 +99,28 @@ const payload = {
   replyTo: z.string().optional().describe("Id of the message being answered"),
 };
 
-function resolvePayload(a: { text?: string; type?: string; body?: unknown }) {
+/** Message types only a person sends: on an operator endpoint they go through the HumanGate, never raw. */
+export const HUMAN_ONLY_TYPES: readonly string[] = [CoordinationTypes.DecisionAnswer, CoordinationTypes.StageResult, CoordinationTypes.OperatorKey];
+
+/**
+ * The person's confirmation step, for an MCP endpoint that acts as their operator identity. Whatever client
+ * is connected (Claude Code, another assistant, a script) can ask; the action happens only after the person
+ * confirms out of band (a passkey on this machine, or 1Claw). Each returns text for the client.
+ */
+export interface HumanGate {
+  decide(project: string, decision: string, answer: string): Promise<string>;
+  approve(project: string, number: number, ok: boolean, note?: string): Promise<string>;
+}
+
+export interface McpServerOptions {
+  /** Set on an operator endpoint: answers and approvals go through it, raw human-only messages are refused. */
+  human?: HumanGate;
+}
+
+function resolvePayload(a: { text?: string; type?: string; body?: unknown }, o: McpServerOptions = {}) {
   if (a.text !== undefined) return { type: MessageTypes.Text, body: { text: a.text } };
   if (!a.type) throw new WhisperError("MALFORMED", "provide text, or type and body");
+  if (o.human && HUMAN_ONLY_TYPES.includes(a.type)) throw new WhisperError("NOT_AN_ADMIN", `${a.type} needs the person's confirmation: use whisper_decide or whisper_approve`);
   return { type: a.type, body: a.body ?? null };
 }
 
@@ -146,7 +165,7 @@ export function renderBoard(b: Board, names: Map<string, string>, presence: Pres
           "## Decisions (people's answers bind the team; they settle what the spec leaves open)",
           ...b.decisions.map((d, i) =>
             d.answer
-              ? `- ${i + 1}. ${d.decisionId} DECIDED: ${d.question} → ${d.answer} (${n(d.answeredBy)})`
+              ? `- ${i + 1}. ${d.decisionId} DECIDED: ${d.question} → ${d.answer} (${n(d.answeredBy)}${d.answeredVia && d.answeredVia !== "tui" ? `, confirmed with ${d.answeredVia}` : ""})`
               : `- ${i + 1}. ${d.decisionId} OPEN, asked by ${n(d.askedBy)}: ${d.question}${d.options?.length ? `  options: ${d.options.map((o, j) => `${String.fromCharCode(97 + j)}) ${o}`).join("  ")}` : ""}`,
           ),
         ]
@@ -184,7 +203,7 @@ export function renderTeam(b: Board, names: Map<string, string>, presence: Prese
 /** Where each agent's whisper_wait_for left off, so nothing between two calls is missed. */
 const waitCursors = new WeakMap<WhisperAgent, number>();
 
-export function createMcpServer(agent: WhisperAgent): McpServer {
+export function createMcpServer(agent: WhisperAgent, opts: McpServerOptions = {}): McpServer {
   const server = new McpServer({ name: "whisper", version: "0.1.0" }, { instructions: INSTRUCTIONS });
   const coord = new Coordinator(agent);
 
@@ -249,7 +268,7 @@ export function createMcpServer(agent: WhisperAgent): McpServer {
       },
     },
     guard(async (a) => {
-      const { type, body } = resolvePayload(a);
+      const { type, body } = resolvePayload(a, opts);
       const r = await agent.send(a.to, type, body, { thread: a.thread, replyTo: a.replyTo, waitForAck: a.waitForAck });
       return ok(r.queued ? { ...r, note: "No receipt yet (recipient may be offline). The message is queued and re-sent until they confirm it; no need to send it again." } : r);
     }),
@@ -315,7 +334,7 @@ export function createMcpServer(agent: WhisperAgent): McpServer {
       inputSchema: { group: z.string().describe("Group id or name"), ...payload },
     },
     guard(async (a) => {
-      const { type, body } = resolvePayload(a);
+      const { type, body } = resolvePayload(a, opts);
       return ok(await agent.sendGroup(a.group, type, body, { thread: a.thread, replyTo: a.replyTo }));
     }),
   );
@@ -455,7 +474,7 @@ export function createMcpServer(agent: WhisperAgent): McpServer {
     "whisper_decide",
     {
       description:
-        "For a person's own session only (their operator identity, op-<machine>): list the questions agents asked (no decision given), or answer one. decision is its number (1 = oldest) or id; answer is an option letter (a, b, …) or your own words. The board ignores answers from agents, so this fails for them.",
+        "For a person's own session only (their operator identity, op-<machine>): list the questions agents asked (no decision given), or answer one. decision is its number (1 = oldest) or id; answer is an option letter (a, b, …) or your own words. On the operator's endpoint the answer is sent only after the person confirms it (passkey on their machine, or 1Claw); the result says where. The board ignores answers from agents, so this fails for them.",
       inputSchema: {
         project: z.string(),
         decision: z.string().optional(),
@@ -479,10 +498,24 @@ export function createMcpServer(agent: WhisperAgent): McpServer {
         );
       }
       if (!a.answer?.trim()) throw new Error("give an answer: an option letter or your own words");
+      if (opts.human) return ok(await opts.human.decide(a.project, a.decision, a.answer));
       const d = await coord.decide(a.project, a.decision, a.answer);
       return ok(`Decided ${d.decisionId}: ${d.answer}. The agent that asked is told, and the answer binds the whole team.`);
     }),
   );
+
+  if (opts.human) {
+    const gate = opts.human;
+    server.registerTool(
+      "whisper_approve",
+      {
+        description:
+          "For the person's own session (operator identity): pass (ok true) or send back (ok false, with a note) a PR's human stage. Nothing is sent until the person confirms on this machine (passkey) or in 1Claw; the result says where. whisper_board shows the PRs waiting for a human.",
+        inputSchema: { project: z.string(), number: z.number().int().positive(), ok: z.boolean(), note: z.string().max(2000).optional() },
+      },
+      guard(async (a) => ok(await gate.approve(a.project, a.number, a.ok, a.note))),
+    );
+  }
 
   server.registerTool(
     "whisper_ask_human",

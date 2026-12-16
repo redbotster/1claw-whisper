@@ -42,6 +42,8 @@ const HOST_HELP = [
   "/approve <pr> [note]       pass a PR's human stage (you, not an agent)     /reject <pr> <why>  send it back",
   "/policy                    the guardrails this machine enforces, and any problems with them",
   "/decide [n] [answer]       questions the agents asked you: list them, or answer one (a, b… picks an option)",
+  "/passkey [add]             your passkeys: add one, so you can confirm answers and approvals from any client",
+  "/confirm [cancel <n>]      what waits for your passkey or 1Claw confirmation; cancel one (nothing is sent)",
   "/reopen <task> [--deps]    open a finished task again (its team.yml id or task id), --deps: and what depends on it",
   "/reload                    git pull and apply team.yml now: new tasks, guardrails, A2A services (no restart)",
   "/summary                   the summary of the last finished run (also: whisper watch --summary)",
@@ -167,6 +169,11 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
     if (pend.length) {
       lines.push([["", ""]], [["NEEDS YOUR APPROVAL", "bold"]]);
       for (const p of pend) lines.push([[` #${p.number} `, "cyan"], [`${p.title ?? ""} by ${p.author}`, ""], [p.also.length ? `  (also waiting for ${p.also.join("; ")})` : "  (everything else passed)", "gray"], [`  /approve ${p.number}`, "cyan"]]);
+    }
+    const waiting = [...host.confirmations.values()];
+    if (waiting.length) {
+      lines.push([["", ""]], [["WAITING FOR YOUR CONFIRMATION", "bold"], ["  (nothing is sent until you confirm; /confirm cancel <n>)", "gray"]]);
+      waiting.forEach((c, i) => lines.push([[` ${i + 1}. `, "cyan"], [c.title, ""], [c.via === "passkey" ? `  passkey: ${c.url}` : `  in 1Claw${c.approvalId ? ` (${c.approvalId})` : ""}`, "gray"], [c.from === "remote" ? "  asked from your assistant or a script" : "", "yellow"]]));
     }
     const open = (await host.decisions().catch(() => [])).map((d, i) => ({ d, i })).filter(({ d }) => !d.answer);
     if (open.length) {
@@ -629,8 +636,12 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
         if (!Number.isInteger(n) || n <= 0) throw new Error(`usage: ${cmd} <pr number> ${cmd === "/reject" ? "<why>" : "[note]"}`);
         const note = args.slice(1).join(" ") || undefined;
         if (cmd === "/reject" && !note) throw new Error("say why, so the author can fix it: /reject <pr> <why>");
-        const gates = await host.approve(n, cmd === "/approve", note);
-        const open = gates.filter((g) => !g.ok);
+        const r = await host.humanApprove(n, cmd === "/approve", note, "tui");
+        if (r.pending) {
+          notice(r.pending.via === "passkey" ? `confirm #${n} with your passkey in the browser: ${r.pending.url}` : `approve #${n} in 1Claw (dashboard or app): it's sent when you do`, "cyan");
+          return refreshAgents();
+        }
+        const open = (await r.done).filter((g) => !g.ok);
         notice(cmd === "/approve" ? `#${n} approved by you. ${open.length ? `Still waiting for: ${open.map((g) => g.detail).join("; ")}` : "Ready to merge: the lead merges it next."}` : `#${n} sent back to its author: ${note}`, cmd === "/approve" ? "green" : "yellow");
         return refreshAgents();
       }
@@ -656,9 +667,37 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
           );
         }
         if (args.length < 2) throw new Error("usage: /decide <n> <a|b|…|your answer in words>");
-        const d = await host.decide(args[0]!, args.slice(1).join(" "));
+        const r = await host.humanDecide(args[0]!, args.slice(1).join(" "), "tui");
+        if (r.pending) {
+          notice(r.pending.via === "passkey" ? `confirm your answer with your passkey in the browser: ${r.pending.url}` : "approve your answer in 1Claw (dashboard or app): it's sent when you do", "cyan");
+          return refreshAgents();
+        }
+        const d = await r.done;
         notice(`decided ${d.decisionId}: ${d.answer}. The agents are told; it binds the team. If it changes the spec, add it to the spec file too.`, "green");
         return refreshAgents();
+      }
+      case "/passkey": {
+        if (!host) throw new Error("/passkey is for whisper up");
+        if (args[0] === "add") {
+          const r = await host.addPasskey();
+          notice(`create your passkey in the browser: ${r.url}`, "cyan");
+          return;
+        }
+        const k = await host.passkeys();
+        if (!k.board.length && !k.local.length) return notice("No passkey yet. /passkey add creates one (Touch ID, Windows Hello or a security key); then you can confirm answers and approvals from any client.", "gray");
+        return notice(`passkeys on the board (every machine checks against these): ${k.board.map((x) => `${x.credentialId.slice(0, 12)}${x.label ? ` (${x.label})` : ""}`).join(", ") || "none yet"}; on this machine: ${k.local.length}`, "gray");
+      }
+      case "/confirm": {
+        if (!host) throw new Error("/confirm is for whisper up");
+        const all = [...host.confirmations.values()];
+        if (args[0] === "cancel") {
+          const c = all[Number(args[1] ?? "1") - 1];
+          if (!c) throw new Error("no such confirmation: /confirm lists them");
+          host.cancelConfirmation(c.id);
+          return notice(`cancelled: ${c.title}. Nothing was sent.`, "yellow");
+        }
+        if (!all.length) return notice("Nothing waits for your confirmation.", "gray");
+        return notice(all.map((c, i) => `${i + 1}. ${c.title}: ${c.via === "passkey" ? c.url : `in 1Claw${c.approvalId ? ` (${c.approvalId})` : ""}`}${c.from === "remote" ? " (asked from your assistant or a script)" : ""}`).join("   "), "cyan");
       }
       case "/reopen": {
         if (!host) throw new Error("/reopen is for whisper up");

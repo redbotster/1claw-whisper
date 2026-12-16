@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { MemoryBus, MemoryTransport } from "@1claw/whisper-transport-memory";
-import { Coordinator, parseTeam } from "@1claw/whisper-sdk";
+import { challengeOf, Coordinator, parseTeam, type HumanAction, type PasskeyKey, type PasskeyProof } from "@1claw/whisper-sdk";
+import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { OneClaw } from "./oneclaw.js";
 import { TeamHost } from "./host.js";
 import { checkTeam } from "./teamcheck.js";
 import { execFile } from "node:child_process";
@@ -36,10 +38,38 @@ const until = async (f: () => Promise<boolean> | boolean, ms = 8000) => {
   throw new Error("timed out");
 };
 
-async function host(text = yml()) {
+/** Touch ID stand-in: real P-256 WebAuthn assertions from "the browser" on http://localhost. */
+function softPasskey() {
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const key: PasskeyKey = { credentialId: randomBytes(16).toString("base64url"), publicKey: publicKey.export({ format: "der", type: "spki" }).toString("base64url"), alg: -7, label: "test" };
+  const assert = (action: HumanAction): PasskeyProof => {
+    const clientDataJSON = Buffer.from(JSON.stringify({ type: "webauthn.get", challenge: challengeOf(action), origin: "http://localhost:1234" }));
+    const authenticatorData = Buffer.concat([createHash("sha256").update("localhost").digest(), Buffer.from([0x05, 0, 0, 0, 1])]);
+    const signature = sign("sha256", Buffer.concat([authenticatorData, createHash("sha256").update(clientDataJSON).digest()]), { key: privateKey, dsaEncoding: "der" });
+    return { kind: "passkey", credentialId: key.credentialId, authenticatorData: authenticatorData.toString("base64url"), clientDataJSON: clientDataJSON.toString("base64url"), signature: signature.toString("base64url") };
+  };
+  return { key, assert };
+}
+
+/** What the confirmation page's script posts back, as the browser would (Host and Origin set). */
+async function postPage(url: string, body: unknown, o: { host?: string; origin?: string } = {}) {
+  const u = new URL(url);
+  const { request } = await import("node:http");
+  return new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const req = request({ host: "127.0.0.1", port: u.port, path: u.pathname, method: body === undefined ? "GET" : "POST", headers: { host: o.host ?? u.host, origin: o.origin ?? u.origin, "content-type": "application/json" } }, (res) => {
+      let t = "";
+      res.on("data", (c) => (t += c));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, text: t }));
+    });
+    req.on("error", reject);
+    req.end(body === undefined ? undefined : JSON.stringify(body));
+  });
+}
+
+async function host(text = yml(), extra: Partial<ConstructorParameters<typeof TeamHost>[0]> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "whisper-run-"));
   const logs: string[] = [];
-  const h = new TeamHost({ repoDir: dir, slug: "acme/x", team: parseTeam(text), machine: "laptop", env: { WHISPER_HOME: join(dir, "home") }, transport: (() => { const bus = new MemoryBus(); return () => new MemoryTransport(bus); })(), agentCommand: fakeAgent, worktrees: false });
+  const h = new TeamHost({ repoDir: dir, slug: "acme/x", team: parseTeam(text), machine: "laptop", env: { WHISPER_HOME: join(dir, "home") }, transport: (() => { const bus = new MemoryBus(); return () => new MemoryTransport(bus); })(), agentCommand: fakeAgent, worktrees: false, openBrowser: false, ...extra, ...(extra.env ? { env: { WHISPER_HOME: join(dir, "home"), ...extra.env } } : {}) });
   h.on("log", (t) => logs.push(t));
   hosts.push(h);
   await h.start();
@@ -96,11 +126,104 @@ describe("whisper up while it runs", () => {
     expect(list.stdout).toContain("1. D-");
     expect(list.stdout).toContain("Is a lone U+FE0F a word?");
     expect(list.stdout).toContain("b) no");
-    const done = await promisify(execFile)(process.execPath, [cli, "decide", "1", "b", "--repo", "acme/x"], { env });
-    expect(done.stdout).toMatch(/Decided D-.*: no/);
+    // Without a passkey or 1Claw set up, a remote client (an assistant, this shell) can't answer for the person.
+    const refusedCli = await promisify(execFile)(process.execPath, [cli, "decide", "1", "b", "--repo", "acme/x"], { env }).catch((e: { stderr: string }) => e);
+    expect((refusedCli as { stderr: string }).stderr).toMatch(/needs the person's confirmation.*passkey add.*do it in the whisper up TUI/s);
+    expect((await h.board())!.decisions[0]!.answer).toBeUndefined();
+    // The TUI still answers at once (policy.confirm allows tui by default).
+    await h.decide("1", "b");
     await until(async () => (await h.board())!.decisions[0]!.answer === "no");
     await until(() => logs.some((l) => /dev: starting again for new work: decided D-.*: no \(you asked\)/.test(l)));
   }, 20_000);
+
+  it("with a passkey, any client can ask and the person confirms on this machine; the board checks the signature", async () => {
+    const text = yml("policy:\n  confirm: [passkey]\n  stages:\n    - review\n    - human\n");
+    const { h, dir, logs, coord } = await host(text);
+    const pk = softPasskey();
+    // /passkey add: the page creates the passkey and posts its public key.
+    const reg = await h.addPasskey();
+    expect((await postPage(reg.url, undefined)).text).toContain("Create passkey");
+    expect((await postPage(reg.url, { ...pk.key }, { origin: "http://evil.example" })).status).toBe(403);
+    expect((await postPage(reg.url, undefined, { host: "evil.example:80" })).status).toBe(421);
+    expect((await postPage(reg.url, { ...pk.key })).status).toBe(200);
+    await reg.done;
+    const op = h.operator!.id;
+    await until(async () => ((await h.board())!.operatorKeys[op] ?? []).length === 1);
+
+    const board = (await h.board())!;
+    await coord("dev").ask(board.groupId, { question: "Is a lone U+FE0F a word?", options: ["yes", "no"] });
+    await until(() => logs.some((l) => l.includes("question for you (1)")));
+    // An assistant on the operator endpoint (here: whisper decide) asks; nothing is sent yet.
+    const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+    const env = { ...process.env, WHISPER_HOME: join(dir, "home") };
+    const asked = await promisify(execFile)(process.execPath, [cli, "decide", "1", "b", "--repo", "acme/x"], { env });
+    expect(asked.stdout).toMatch(/Not sent yet.*passkey: http:\/\/localhost:\d+\/c\//s);
+    const url = /(http:\/\/localhost:\d+\/c\/[A-Za-z0-9_-]+)/.exec(asked.stdout)![1]!;
+    expect(h.confirmations.size).toBe(1);
+    // The page shows what the board says, and what gets signed.
+    const pageText = (await postPage(url, undefined)).text;
+    expect(pageText).toContain("Is a lone U+FE0F a word?");
+    expect(pageText).toContain("Your answer: no");
+    // The model can't skip the page with a raw message on the operator endpoint.
+    const client = new Client({ name: "t", version: "0" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(h.operatorMcp!.url), { requestInit: { headers: { Authorization: `Bearer ${h.operatorMcp!.token}` } } }));
+    const raw = (await client.callTool({ name: "whisper_send_group", arguments: { group: board.groupId, type: "decision.answer", body: { decisionId: board.decisions[0]?.decisionId ?? "x", answer: "yes" } } })) as { content: Array<{ text: string }>; isError?: boolean };
+    await client.close();
+    expect(raw.isError).toBe(true);
+    expect(raw.content[0]!.text).toMatch(/needs the person's confirmation/);
+    // The person touches the passkey: the page posts the assertion.
+    const d = (await h.board())!.decisions[0]!;
+    expect((await postPage(url, pk.assert({ kind: "decide", group: board.groupId, decisionId: d.decisionId, answer: "no" }))).status).toBe(200);
+    await until(async () => (await coord("dev").board(board.groupId)).decisions[0]!.answer === "no");
+    expect((await coord("dev").board(board.groupId)).decisions[0]!.answeredVia).toBe("passkey");
+    expect(h.confirmations.size).toBe(0);
+    // Even in the TUI, this policy needs the passkey.
+    await coord("dev").ask(board.groupId, { question: "Second?" });
+    await until(async () => (await h.board())!.decisions.length === 2);
+    const tui = await h.humanDecide("2", "fine", "tui");
+    expect(tui.pending?.via).toBe("passkey");
+    h.cancelConfirmation(tui.pending!.id);
+    await expect(tui.done).rejects.toThrow(/cancelled/);
+    expect((await h.board())!.decisions[1]!.answer).toBeUndefined();
+  }, 30_000);
+
+  it("with 1Claw, the person approves in 1Claw; agents never see the 1Claw key", async () => {
+    const calls: string[] = [];
+    let decided = false;
+    const fake: typeof fetch = async (input, init) => {
+      const url = String(input);
+      calls.push(`${init?.method ?? "GET"} ${new URL(url).pathname}`);
+      const j = (v: unknown) => new Response(JSON.stringify(v), { status: 200, headers: { "content-type": "application/json" } });
+      if (url.endsWith("/v1/auth/agent-token")) return j({ access_token: "jwt", expires_in: 900 });
+      if (url.endsWith("/v1/approvals/request")) {
+        const b = JSON.parse(String(init?.body));
+        expect(b).toMatchObject({ action: "whisper.approve", declared_risk_tier: 2, payload: { repo: "acme/x", kind: "stage", number: 7, ok: true } });
+        expect(b.summary.title).toContain("Approve PR #7");
+        return new Response(JSON.stringify({ id: "apr_123", risk_tier: 2 }), { status: 202 });
+      }
+      if (url.endsWith("/v1/approvals/apr_123")) return j({ id: "apr_123", status: decided ? "approved" : "pending", decided_by: "kevin", risk_tier: 2 });
+      return new Response("{}", { status: 404 });
+    };
+    const text = yml("policy:\n  confirm: [1claw]\n  stages:\n    - review\n    - human\n");
+    const dir0 = mkdtempSync(join(tmpdir(), "whisper-env-"));
+    const envProbe = { bin: process.execPath, args: () => ["-e", `require("fs").writeFileSync(${JSON.stringify(join(dir0, "env.txt"))}, process.env.ONECLAW_AGENT_API_KEY ?? "none"); console.log(JSON.stringify({type:"result",subtype:"success"}))`] };
+    const { h, coord } = await host(text, { oneClaw: new OneClaw({ apiKey: "ocv_x", baseUrl: "https://api.1claw.test" }, { fetch: fake, pollMs: 20 }), env: { ONECLAW_AGENT_API_KEY: "ocv_secret" }, agentCommand: envProbe });
+    expect(readFileSync(join(dir0, "env.txt"), "utf8")).toBe("none");
+    const board = (await h.board())!;
+    await coord("lead").prOpened(board.groupId, { number: 7, title: "lib", reviewer: "dev" });
+    await until(async () => (await h.board())!.prs.length === 1);
+    await coord("dev").review(board.groupId, 7, "approved", "ok");
+    await until(async () => (await h.board())!.prs[0]!.reviews.length === 1);
+    const r = await h.humanApprove(7, true, undefined, "remote");
+    expect(r.pending?.via).toBe("1claw");
+    expect(r.text).toMatch(/approves it in 1Claw/);
+    await until(() => [...h.confirmations.values()].some((c) => c.approvalId === "apr_123"));
+    expect((await h.board())!.prs[0]!.stages).toHaveLength(0);
+    decided = true;
+    await r.done;
+    await until(async () => (await coord("lead").board(board.groupId)).prs[0]!.stages.some((s) => s.stage === "human" && s.via === "1claw"));
+    expect(calls).toContain("POST /v1/approvals/request");
+  }, 30_000);
 
   it("writes a timeline and, once every task is done, a run summary", async () => {
     const { h, dir, coord } = await host();

@@ -32,7 +32,7 @@ function parseArgs(argv: string[]) {
     if (a.startsWith("--")) {
       const [k, v] = a.slice(2).split("=", 2) as [string, string | undefined];
       if (v !== undefined) flags[k] = v;
-      else if (argv[i + 1] && !argv[i + 1]!.startsWith("--") && !["no-start", "help", "check", "no-worktrees", "ci", "summary", "all"].includes(k)) flags[k] = argv[++i]!;
+      else if (argv[i + 1] && !argv[i + 1]!.startsWith("--") && !["no-start", "help", "check", "no-worktrees", "ci", "summary", "all", "reject"].includes(k)) flags[k] = argv[++i]!;
       else flags[k] = true;
     } else rest.push(a);
   }
@@ -58,7 +58,10 @@ const USAGE = `whisper: encrypted agent-to-agent coordination
       activity from every machine. --summary: the last finished run's summary
   whisper decide [N ANSWER...] [--repo owner/name]
       the questions agents asked a person; with N and ANSWER, answer one (an option letter or your
-      own words). Needs whisper up running on this machine: it answers as this machine's person.
+      own words). Needs whisper up running on this machine: it answers as this machine's person,
+      after you confirm with your passkey (a browser page opens) or in 1Claw.
+  whisper approve <PR> [--reject] [NOTE...] [--repo owner/name]
+      pass (or send back) a PR's human stage, confirmed the same way
   whisper tui                   the TUI for one identity (WHISPER_PROFILE=...)
 `;
 
@@ -423,8 +426,8 @@ async function watch() {
   }
 }
 
-/** Answers (or lists) the agents' questions through the running whisper up, as this machine's operator. */
-async function decideCmd() {
+/** Calls a tool on this machine's operator endpoint (the running whisper up). */
+async function operatorTool(name: string, args: (slug: string) => Record<string, unknown>): Promise<string> {
   const repo = await repoHere(process.env.INIT_CWD ?? process.cwd());
   const slug = typeof flags.repo === "string" ? flags.repo : repo?.slug;
   if (!slug) die("which repo?", "run it inside the repo whisper up runs for, or pass --repo owner/name");
@@ -437,16 +440,28 @@ async function decideCmd() {
   const client = new Client({ name: "whisper-decide", version: "0" });
   const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${ep!.port}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${ep!.token}` } } });
   await client.connect(transport).catch(() => die(`whisper up for ${slug} isn't running on this machine`, "start it: whisper up"));
-  const [decision, ...words] = rest;
-  const r = (await client.callTool({ name: "whisper_decide", arguments: { project: slug, ...(decision ? { decision, answer: words.join(" ") } : {}) } })) as {
-    content: Array<{ text: string }>;
-    isError?: boolean;
-  };
+  const r = (await client.callTool({ name, arguments: args(slug!) })) as { content: Array<{ text: string }>; isError?: boolean };
   await client.close();
   const text = r.content[0]?.text ?? "";
   if (r.isError) die(text.replace(/^(error: |[A-Z_]+: )/, ""));
+  return text;
+}
+
+/** Answers (or lists) the agents' questions through the running whisper up, as this machine's operator. */
+async function decideCmd() {
+  const [decision, ...words] = rest;
+  const text = await operatorTool("whisper_decide", (project) => ({ project, ...(decision ? { decision, answer: words.join(" ") } : {}) }));
   process.stdout.write(`${text}\n`);
   if (!decision && /open/.test(text)) say(c("2", "answer: whisper decide <N> <letter or your words>"));
+}
+
+async function approveCmd() {
+  const [n, ...words] = rest;
+  const number = Number(String(n ?? "").replace(/^#/, ""));
+  if (!Number.isInteger(number) || number <= 0) die("usage: whisper approve <PR number> [--reject] [note]");
+  if (flags.reject && !words.length) die("say why, so the author can fix it: whisper approve <PR> --reject <why>");
+  const text = await operatorTool("whisper_approve", (project) => ({ project, number, ok: !flags.reject, ...(words.length ? { note: words.join(" ") } : {}) }));
+  process.stdout.write(`${text}\n`);
 }
 
 function passthrough(file: string) {
@@ -482,6 +497,9 @@ switch (cmd) {
     break;
   case "decide":
     await decideCmd();
+    break;
+  case "approve":
+    await approveCmd();
     break;
   case "help":
   case "--help":

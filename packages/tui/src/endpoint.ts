@@ -1,7 +1,7 @@
 import { chmod, readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomBytes, toB64u } from "@1claw/whisper-core";
-import { serveMcpHttp } from "@1claw/whisper-mcp";
+import { serveMcpHttp, type McpServerOptions } from "@1claw/whisper-mcp";
 import type { WhisperAgent } from "@1claw/whisper-sdk";
 
 export interface StableEndpoint {
@@ -19,12 +19,12 @@ export interface StableEndpoint {
  * Serves an agent over MCP (loopback HTTP + bearer token) on the same port and token as last time, so
  * coding agents can reconnect after a restart. Writes `mcp.json` (an MCP client config) into `dir`.
  */
-export async function serveStableMcp(agent: WhisperAgent, dir: string, wantedPort?: number): Promise<StableEndpoint> {
+export async function serveStableMcp(agent: WhisperAgent, dir: string, wantedPort?: number, server?: McpServerOptions): Promise<StableEndpoint> {
   const listeners: Array<(n: number) => void> = [];
   const endpointFile = join(dir, "mcp-endpoint.json");
   const saved = await readFile(endpointFile, "utf8").then((t) => JSON.parse(t) as { port: number; token: string }).catch(() => undefined);
   const token = saved?.token ?? toB64u(randomBytes(24));
-  const serve = (port: number) => serveMcpHttp(agent, { token, port, onSessionChange: (n) => listeners.forEach((f) => f(n)) });
+  const serve = (port: number) => serveMcpHttp(agent, { token, port, server, onSessionChange: (n) => listeners.forEach((f) => f(n)) });
   const h = await serve(Number(wantedPort ?? saved?.port ?? 0)).catch(() => serve(0)); // port taken: fall back to a free one
   await writeFile(endpointFile, JSON.stringify({ port: h.port, token }), { mode: 0o600 });
   await chmod(endpointFile, 0o600);

@@ -58,6 +58,12 @@ export function checkTeam(root: string, t: TeamSpec): CheckItem[] {
     const touched = t.tasks.flatMap((x) => x.files ?? []);
     if (touched.length && !touched.some((f) => human.paths!.some((g) => globMatch(g, f)))) out.push({ level: "info", text: `the human stage (${human.paths.join(", ")}) matches none of the tasks' files yet` });
   }
+  // How a person confirms answers and approvals.
+  if (p) {
+    const cf = p.confirm ?? ["tui", "passkey", "1claw"];
+    if (!cf.includes("tui")) out.push({ level: "info", text: `answers and human approvals need a ${cf.join(" or ")} confirmation, checked by every machine${cf.includes("passkey") ? ": run /passkey add in whisper up on each machine with a person" : ""}` });
+    else if (human || t.tasks.length) out.push({ level: "info", text: "the TUI answers and approves without proof; an assistant or script on the operator endpoint must still confirm with a passkey or 1Claw", fix: "confirm: [passkey] makes every machine check a passkey signature, TUI included" });
+  }
   for (const [n, a] of Object.entries(t.a2a ?? {})) {
     if (a.command) out.push({ level: "info", text: `a2a.${n} runs \`${a.command}\` on ${a.machine} once the person there allows it (/a2a allow ${n})` });
     else out.push({ level: "info", text: `a2a.${n}: start ${a.url} on ${a.machine} yourself (or add command: so whisper up runs it)` });

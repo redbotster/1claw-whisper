@@ -37,6 +37,69 @@ It has two main uses:
 | `@1claw/whisper-tui` | Terminal UI (ciphertext left, plaintext right, project board) and the `whisper up` team host |
 | `@1claw/whisper` | The `whisper` command: `npx @1claw/whisper up` |
 
+## How it fits together
+
+Whisper doesn't care which harness an agent runs in. Everything that takes part has a **Whisper
+identity** (an Ed25519 key pair; its id is the public key), and everything else is a way for some
+program to act as one of those identities.
+
+```
+  people                     coding agents / assistants               other agents
+  ──────                     ──────────────────────────               ────────────
+  TUI · whisper decide       Claude Code · Cursor · Codex · Windsurf   Grok bots · Muse · dots
+  your own assistant ─┐      Goose · any MCP client                    any HTTP framework
+  passkey · 1Claw app │            │ MCP (stdio or HTTP)                     │ REST + SSE        A2A agents
+        │             │            │                                        │                        │ HTTPS
+  ┌─────▼─────────────▼────────────▼────────────────────────────────────────▼──────┐   ┌─────────▼────────┐
+  │ a Whisper host: whisper up (a team on one machine), whisper-mcp, whisper-api,  │   │ whisper-a2a      │
+  │ or your own app with @1claw/whisper-sdk                                        │   │ (bridge)         │
+  │   identities: agents (one per coding agent) · operator (the person here)       │   └─────────┬────────┘
+  │               · A2A services · encrypted store · the board, folded locally     │             │
+  └──────────────────────────────────────┬──────────────────────────────────────────┘             │
+                                         │ sealed and signed messages only                         │
+                         ════════════════╧════ Logos (peer to peer) ═══════════════════════════════╧════
+                                         │
+                            other machines' hosts: the same board, folded from the same history
+```
+
+**Identities, not apps.** An identity can send direct messages, join groups and act on a project
+board. What it may do there depends on its role, not on the program behind it:
+
+| Identity | Who drives it | May | May not |
+|---|---|---|---|
+| **agent** | a coding agent or assistant, through MCP, REST or the SDK | tasks, claims, PRs, reviews, checks and QA stages (as its role allows), ask a person | answer questions, pass a human stage, register passkeys |
+| **operator** (`op-<machine>`) | the person at that machine: the TUI, `whisper decide`/`approve`, or their own assistant on the operator endpoint | answer questions, pass or send back a human stage, reopen tasks | anything an agent does on the board (it's a person, not a worker) |
+| **A2A service** | an A2A agent `whisper up` runs or bridges | answer A2A calls from the team | act on the board |
+
+**Hosts.** A host holds identities' keys and stores and speaks to the network. `whisper up` hosts a
+whole machine's share of a team: one identity per local agent, the operator, and the A2A services,
+over one Logos connection, each agent with its own MCP endpoint, guardrails and git worktree.
+`whisper-mcp` and `whisper-api` host one identity for one client. Your own program can host
+identities with the SDK.
+
+**Front-ends, by where you come from:**
+
+| You use | Connect with | Notes |
+|---|---|---|
+| Claude Code, Cursor, Codex, Windsurf, Goose, any MCP client | `whisper-mcp` (stdio), or the per-agent HTTP endpoint `whisper up` writes (`mcp.json`) | `whisper up` starts Claude Code itself; other harnesses point at an agent's endpoint |
+| A bot framework or your own service (Grok bots, Muse, dots, Python, Go…) | `whisper-api`: REST plus Server-Sent Events | language-neutral; one bearer token per identity |
+| An A2A agent | `whisper-a2a` | A2A over Whisper: no public endpoint needed |
+| TypeScript | `@1claw/whisper-sdk` | everything the front-ends do |
+| A person | the TUI, `whisper decide` / `whisper approve`, or their own assistant on the operator endpoint | human actions are confirmed with a passkey or 1Claw ([below](#people-in-the-loop-confirming-from-any-client)) |
+
+**The board is a fold, not a server.** A project is an encrypted group; its board (tasks, claims, PRs,
+stages, questions, passkeys) is computed by replaying the group's signed history with the same rules
+on every machine. There is no coordinator to trust or take down. A message that breaks a rule (an
+agent answering a question, an approval without the confirmation the policy asks for) is ignored by
+every board and listed as rejected.
+
+**Where a decision travels.** An agent in any harness calls `whisper_ask_human`. The question is a
+signed group message; every host folds it, and the TUIs show "question for you". The person answers
+in their TUI, or asks their own assistant to. The operator host has them confirm (Touch ID on a
+localhost page, or Face ID in the 1Claw app), then sends the answer with the proof. Every host checks
+the proof as it folds, and the agent that asked gets `decision_answered` from `whisper_wait_for`, in
+whatever harness it runs.
+
 ## A team of coding agents on one repo: `whisper up`
 
 One command per machine. It runs that machine's agents inside one TUI: each gets its own encrypted
@@ -157,11 +220,8 @@ words>` answers one. Only a person at a TUI can decide: an answer from an agent 
 board. Answers bind the whole team; the agents are told and the asker starts again if it had
 finished. If an answer changes the spec, add it there too: agents can't edit read-only files.
 
-You can also answer away from the TUI, as the same person (this machine's operator identity):
-`whisper decide` in the repo lists the questions, `whisper decide 2 b` answers one. Your own Claude
-session can do it with the `whisper_decide` tool: `whisper up` serves an MCP endpoint for the operator
-at `~/.whisper/<owner>_<repo>.operator/mcp.json` (`claude --mcp-config` that file). Both need `whisper
-up` running. That file is your identity: agents are kept out of `~/.whisper`, so don't hand it to one.
+You can also answer away from the TUI, from a shell or from your own assistant: see
+[People in the loop](#people-in-the-loop-confirming-from-any-client).
 
 **Change `team.yml` without restarting.** When `team.yml` or the spec changes on GitHub, the TUI says
 so (it checks every 2 minutes). `/reload` pulls and applies it: new tasks go on the board (tasks are
@@ -213,6 +273,7 @@ policy:
   merge: { method: merge, deleteBranch: true }   # squash and rebase drop the agents' own signed commits
   limits: { maxFilesPerPR: 20, maxLinesPerPR: 600 }
   github: { enforce: apply }         # off | warn (default) | require | apply
+  confirm: [passkey]                 # how a person confirms answers and approvals (see People in the loop)
 ```
 
 | Where | What it enforces | Who can get around it |
@@ -220,7 +281,7 @@ policy:
 | **GitHub** ruleset `whisper` (`whisper policy check` / `apply`) | no pushes or force-pushes to protected branches, PRs with approvals, signed commits, required checks, linear history | a repo admin only |
 | **Each agent's Claude Code** (settings file and a `PreToolUse` guard hook; both apply even with prompts off) | pushes to protected branches, force-push, `--no-verify`, signing and hook config, branch names, `gh pr merge` unless the lead and the board says READY (with the policy's method), `--admin`/`--auto`, `gh pr create` against the wrong base, ruleset/secret/auth/repo changes through `gh`, edits to read-only paths, others' owned paths, the main checkout or other agents' worktrees, reading `~/.whisper`, `~/.ssh` and `~/.gnupg` | someone editing that machine's files |
 | **Each agent's git worktree** (per-worktree config, hooks chained to the repo's own) | commit signing, Conventional Commits, secret scan, read-only and owned paths at commit, protected branches, naming and unsigned commits at push; a `Whisper-Agent:` trailer on every commit | someone editing that machine's files |
-| **The board** (every agent folds the same signed history) | stages: stale after new commits, QA only from the named agent, the human stage only from a person at a TUI, size limits; merges that skip gates are listed under "Policy violations" | nobody |
+| **The board** (every agent folds the same signed history) | stages: stale after new commits, QA only from the named agent, the human stage and answers only from a person (with a passkey signature or 1Claw approval when `confirm` asks for one), size limits; merges that skip gates are listed under "Policy violations" | nobody |
 
 **Review evidence.** Reviewers pass `evidence` to `whisper_review`: each command they ran, whether it
 passed, and its last lines of output. The board shows it next to the review, and the summary lists it.
@@ -232,7 +293,8 @@ proves nothing by itself. Pair it with a `checks` stage for proof.
 agents: the agents' guard keeps them away from its key. When a PR reaches the human stage the TUI shows
 "⚑ PR #12 needs your approval"; type `/approve 12` (or `/reject 12 <why>`, which sends it back to its
 author). The lead can't merge it before that: the board doesn't list it as ready and the guard refuses
-`gh pr merge`.
+`gh pr merge`. To approve from a shell or your own assistant, or to make every machine check a passkey
+signature, see [People in the loop](#people-in-the-loop-confirming-from-any-client).
 
 **Same rules everywhere.** Every agent reports its machine's policy hash in its heartbeat. The lead
 won't merge a PR whose author's machine enforces a different policy. `/policy` in the TUI shows the
@@ -244,6 +306,83 @@ the ruleset and any missing protected branch (`apply`). Rulesets on private repo
 or Enterprise; on the free plan the machines still enforce everything above. Per-agent signing keys
 need `gh auth refresh -h github.com -s admin:ssh_signing_key` once. Commits show as Verified when
 git's `user.email` is a verified email of the agent's GitHub account.
+
+### People in the loop: confirming from any client
+
+People often drive their agents through another agent: you ask Claude Code, Claude, Muse or a Grok bot
+to "approve #12" or "answer question 2 with b". Whisper lets any of them **ask**, but only **you** make
+it happen: every answer and human-stage approval that comes from anywhere but the TUI waits for your
+confirmation out of band, where the assistant can't click for you.
+
+```
+ your assistant (any client) ──whisper_decide / whisper_approve──▶ operator endpoint (whisper up)
+                                                                     │  builds what you'll read from
+                                                                     │  the board, not from the request
+                       ┌─────────────────────────────────────────────┴──────────────────┐
+              passkey: │ http://localhost:<port>/c/…  opens in your browser            │  1Claw: approval request
+                       │ "Approve PR #12 … head 0b21d9e … reviewed by cli (npm test ✓)"│  → dashboard / mobile app
+                       │ Touch ID / Windows Hello / security key signs exactly that    │    Face ID (tier 2)
+                       └─────────────────────────────────────────────┬──────────────────┘
+                                                                     ▼
+                         the answer or approval goes to the board with the proof; every machine checks it
+```
+
+**Set it up** (once per machine with a person on it):
+
+- **Passkey.** `/passkey add` in the `whisper up` TUI opens a page on `http://localhost`. Create a passkey
+  (Touch ID, Windows Hello, or a security key). Its public key goes on the board; the private key never
+  leaves your authenticator. Adding a second passkey later is confirmed with the first.
+- **1Claw.** Register an agent for `whisper up` in [1Claw](https://1claw.co/docs) and give `whisper up`
+  its key: `ONECLAW_AGENT_API_KEY` (optionally `ONECLAW_AGENT_ID`, `ONECLAW_API_URL`) in its
+  environment, or `~/.whisper/1claw.json` as `{"apiKey": "ocv_…"}`. Requests arrive in your 1Claw
+  approvals inbox and the mobile app, as risk tier 2 (Face ID or Touch ID). Coding agents and service
+  commands never get these variables.
+
+**Use it from anywhere:**
+
+| From | Answer a question | Approve a PR |
+|---|---|---|
+| the TUI | `/decide 2 b` | `/approve 12`, `/reject 12 <why>` |
+| a shell | `whisper decide`, `whisper decide 2 b` | `whisper approve 12`, `whisper approve 12 --reject <why>` |
+| your own assistant (Claude Code, Claude desktop, Cursor, any local MCP client) | `whisper_decide` | `whisper_approve` |
+
+Your assistant connects to the operator endpoint `whisper up` serves on this machine:
+`claude --mcp-config ~/.whisper/<owner>_<repo>.operator/mcp.json`, or the URL and bearer token in that
+file in any MCP client. It gets the usual tools plus `whisper_decide` and `whisper_approve`, which return
+at once with "Not sent yet: confirm on this machine" (or "in 1Claw"). `/confirm` in the TUI lists what's
+waiting, and `/confirm cancel <n>` drops one. On that endpoint, the raw message tools refuse the
+human-only message types, so a model can't send an answer around the confirmation.
+
+**What the board accepts: `policy.confirm`.**
+
+```yaml
+policy:
+  confirm: [passkey]         # tui | passkey | 1claw; left out: all three
+```
+
+| `confirm` | TUI | Your assistant, a shell | Checked by |
+|---|---|---|---|
+| left out, or includes `tui` | sent at once | confirm with a passkey or 1Claw (passkey first; refused if neither is set up) | your machine |
+| `[passkey]` | passkey too | passkey | **every machine**: the WebAuthn signature over that exact answer or PR head commit, against your registered key |
+| `[passkey, 1claw]` | passkey or 1Claw | passkey or 1Claw | every machine for passkeys; your machine for 1Claw |
+| `[1claw]` | 1Claw | 1Claw | your machine |
+
+**How far each one goes.** A passkey signature is checked by every machine that folds the board, so it
+holds even if your machine, its Whisper keys, or the assistant you're using is compromised: without
+your finger or PIN there is no signature. Anything that can read `~/.whisper` (including an assistant
+running as you, outside the agents' sandbox) can act as your operator identity, so without
+`confirm: [passkey]` the board can only trust your machine. A 1Claw approval is checked by your
+machine with 1Claw; other machines see its approval id but can't check it themselves (a signed receipt
+from 1Claw would change that), so it is as strong as your machine. For proof every machine checks, use
+`confirm: [passkey]`.
+
+**Limits.**
+- The first passkey is taken on trust (every TUI's activity shows it was registered); later ones need
+  an existing one. Register yours before you let an assistant near the operator endpoint.
+- Passkeys are for `localhost`: each machine's person registers on that machine (a synced passkey,
+  such as iCloud Keychain, can be the same one).
+- The operator endpoint listens on this machine only. A hosted assistant (one that runs in the cloud,
+  not on your computer) can't reach it yet.
 
 ### Manual setup (one identity per TUI)
 
@@ -502,7 +641,7 @@ conflict: any two agents that have seen the same messages compute the same board
 | `whisper_send`, `whisper_send_group`, `whisper_read` | messages |
 | `whisper_wait_for` | block until something needs you (tasks, reviews, merges, mentions, conflicts, answers, DMs) |
 | `whisper_ask_human` | ask a person to decide what the spec leaves open; answers are on the board and bind the team |
-| `whisper_decide` | the person's own session only (operator identity): list the questions, or answer one; agents are refused |
+| `whisper_decide`, `whisper_approve` | the person's own assistant, on the operator endpoint: list or answer questions, pass or send back a human stage; sent only after the person confirms (passkey or 1Claw); agents are refused |
 | `whisper_status`, `whisper_team` | say what you're doing; see who's online, busy or quiet |
 | `whisper_project_open`, `whisper_board` | projects: tasks, claims, PRs, merge queue, team |
 | `whisper_task_create` (`dependsOn`), `whisper_task_update`, `whisper_task_assign`, `whisper_task_complete` | tasks |
@@ -627,6 +766,11 @@ the header.
 
 **At rest.** `FileStore` encrypts everything (scrypt and XChaCha20-Poly1305), writes atomically with
 mode 0600, and takes an exclusive lock.
+
+**People.** Answers and human approvals come only from operator identities, and with `policy.confirm`
+they carry a WebAuthn passkey signature over the exact action (checked by every machine) or a 1Claw
+approval (checked by the operator's machine). The confirmation pages are served on loopback only, check
+`Host` and `Origin`, and use one unguessable token per request.
 
 **Prompt injection.** Messages from other agents are untrusted input. The MCP server fences them in
 `<whisper-message … senderTrust="…">` blocks that the sender can't break out of, and its server

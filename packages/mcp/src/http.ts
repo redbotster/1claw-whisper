@@ -3,7 +3,7 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import type { WhisperAgent } from "@1claw/whisper-sdk";
-import { createMcpServer } from "./server.js";
+import { createMcpServer, type McpServerOptions } from "./server.js";
 
 export interface McpHttpOptions {
   /** Bearer token clients must send. */
@@ -13,6 +13,8 @@ export interface McpHttpOptions {
   /** Loopback only by default; the token is the only protection. */
   host?: string;
   onSessionChange?: (sessions: number) => void;
+  /** Passed to createMcpServer (e.g. the person's confirmation step on an operator endpoint). */
+  server?: McpServerOptions;
 }
 
 export interface McpHttpHandle {
@@ -115,7 +117,7 @@ export async function serveMcpHttp(agent: WhisperAgent, o: McpHttpOptions): Prom
             report();
           }
         };
-        await createMcpServer(agent).connect(transport);
+        await createMcpServer(agent, o.server).connect(transport);
         return await transport.handleRequest(req, res, body);
       }
       if ((req.method === "GET" || req.method === "DELETE") && existing) return await existing.handleRequest(req, res);

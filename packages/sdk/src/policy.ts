@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { WhisperError } from "@1claw/whisper-core";
+import { CONFIRM_METHODS, type ConfirmMethod } from "./human.js";
 
 /**
  * Guardrails for a team (the `policy:` section of .whisper/team.yml). One description, enforced in four
@@ -27,6 +28,16 @@ export interface TeamPolicy {
   merge: { method: "squash" | "merge" | "rebase"; deleteBranch: boolean };
   limits: { maxFilesPerPR?: number; maxLinesPerPR?: number };
   github: { enforce: "off" | "warn" | "require" | "apply" };
+  /**
+   * How a person confirms human actions (answers, human-stage approvals). Left out: any of them, and
+   * typing in the TUI counts on its own. Without "tui", every board checks for a passkey or 1Claw proof.
+   */
+  confirm?: ConfirmMethod[];
+}
+
+/** The confirmation methods a policy accepts (all of them when it doesn't say). */
+export function confirmMethods(p: TeamPolicy | undefined): ConfirmMethod[] {
+  return p?.confirm?.length ? p.confirm : [...CONFIRM_METHODS];
 }
 
 export type StageSpec =
@@ -95,7 +106,7 @@ export function parsePolicy(raw: unknown, o: { agents: string[]; machines: strin
   const known = (m: Record<string, unknown>, keys: string[], where: string) => {
     for (const k of Object.keys(m)) if (!keys.includes(k)) fail(`${where}${where ? "." : ""}${k} is not a setting (use ${keys.join(", ")})`);
   };
-  known(r, ["branches", "commits", "paths", "stages", "merge", "limits", "github"], "");
+  known(r, ["branches", "commits", "paths", "stages", "merge", "limits", "github", "confirm"], "");
 
   const b = obj("branches");
   known(b, ["base", "protected", "name"], "branches");
@@ -188,6 +199,13 @@ export function parsePolicy(raw: unknown, o: { agents: string[]; machines: strin
   const g = obj("github");
   known(g, ["enforce"], "github");
   p.github.enforce = oneOf(g.enforce, ["off", "warn", "require", "apply"] as const, "github.enforce", "warn");
+
+  const cf = strs(r.confirm, "confirm");
+  if (cf) {
+    if (!cf.length) fail(`confirm must list at least one of ${CONFIRM_METHODS.join(", ")}`);
+    for (const m of cf) if (!CONFIRM_METHODS.includes(m as ConfirmMethod)) fail(`confirm: "${m}" is not a method (use ${CONFIRM_METHODS.join(", ")})`);
+    p.confirm = [...new Set(cf as ConfirmMethod[])];
+  }
   return p;
 }
 
@@ -255,7 +273,7 @@ export function describePolicy(p: TeamPolicy, o: { agent?: string; isLead?: bool
     s.kind === "review" ? `${s.approvals} approval${s.approvals === 1 ? "" : "s"}${s.from === "other-account" ? " from another GitHub account" : ""}${s.evidence ? " with evidence (what the reviewer ran, all passing)" : ""}`
       : s.kind === "checks" ? `GitHub checks green (${s.contexts.join(", ")})`
         : s.kind === "qa" ? `QA sign-off by ${s.by}${s.run ? ` (\`${s.run}\`)` : ""}`
-          : `a human's approval in the TUI${s.paths?.length ? ` when it touches ${s.paths.map((x) => `\`${x}\``).join(", ")}` : ""}`);
+          : `a human's approval${p.confirm && !p.confirm.includes("tui") ? ` (confirmed with ${p.confirm.join(" or ")})` : ""}${s.paths?.length ? ` when it touches ${s.paths.map((x) => `\`${x}\``).join(", ")}` : ""}`);
   if (gates.length) out.push(`A PR merges only after, in order: ${gates.join(" → ")}. The board shows what each PR waits for.`);
   out.push(`Merge with \`gh pr merge <n> --${p.merge.method}${p.merge.deleteBranch ? " --delete-branch" : ""}\` (lead only, only when the board says it's ready).`);
   return out;
