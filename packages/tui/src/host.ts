@@ -471,6 +471,7 @@ export class TeamHost extends Emitter<HostEvents> {
 
     await this.pair();
     await this.ensureProject();
+    await this.afterBoard().catch(() => undefined); // see the board as it stands once its tasks are there
     await this.announceServices();
     for (const h of this.agents.values()) await this.maybeStart(h);
     this.watchUpstream();
@@ -653,6 +654,8 @@ export class TeamHost extends Emitter<HostEvents> {
   private decisionsSeen?: Set<string>;
   private activitySeen = 0;
   private lastSummary?: string;
+  /** Whether this host has seen the board with work left: a summary is written only when a run ends while it watches. */
+  private sawUnfinished = false;
   /** After board changes: tell the person about questions, log activity, wake agents with new work, sum up a finished run. */
   private async afterBoard() {
     if (this.stopping) return;
@@ -660,7 +663,7 @@ export class TeamHost extends Emitter<HostEvents> {
     if (!board) return;
     const name = (id?: string) => (id ? (board.project?.team?.[id]?.name ?? id.slice(0, 10)) : "?");
     // Board activity, from every machine, into the timeline.
-    for (const a of board.activity) {
+    for (const a of [...board.activity].sort((x, y) => x.at - y.at)) {
       if (a.at <= this.activitySeen) continue;
       this.timeline({ kind: "board", at: a.at, by: name(a.by), text: a.summary });
     }
@@ -679,8 +682,12 @@ export class TeamHost extends Emitter<HostEvents> {
       }
     });
     await this.wakeAgents(board);
-    // The run is over: every task finished, nothing open. Once per state of the board.
-    if (board.tasks.length && board.tasks.every((t) => ["done", "rejected", "failed"].includes(t.status)) && !board.prs.some((p) => p.state !== "merged")) {
+    // The run is over: every task finished, nothing open. Once per state of the board, and only for a run
+    // that ended while this host watched (at start the board may be finished only because team.yml's new
+    // tasks aren't on it yet).
+    const finished = board.tasks.length > 0 && board.tasks.every((t) => ["done", "rejected", "failed"].includes(t.status)) && !board.prs.some((p) => p.state !== "merged");
+    if (!finished) this.sawUnfinished = true;
+    if (finished && this.sawUnfinished) {
       const key = summaryKey(board);
       const keyFile = join(this.o.repoDir, ".whisper", "logs", ".summary-key");
       this.lastSummary ??= await readFile(keyFile, "utf8").catch(() => "");
