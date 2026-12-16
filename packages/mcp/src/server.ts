@@ -452,6 +452,39 @@ export function createMcpServer(agent: WhisperAgent): McpServer {
   );
 
   server.registerTool(
+    "whisper_decide",
+    {
+      description:
+        "For a person's own session only (their operator identity, op-<machine>): list the questions agents asked (no decision given), or answer one. decision is its number (1 = oldest) or id; answer is an option letter (a, b, …) or your own words. The board ignores answers from agents, so this fails for them.",
+      inputSchema: {
+        project: z.string(),
+        decision: z.string().optional(),
+        answer: z.string().max(2000).optional(),
+      },
+    },
+    guard(async (a) => {
+      const board = await coord.board(a.project);
+      if (!a.decision) {
+        if (!board.decisions.length) return ok("No questions on the board.");
+        const name = (id?: string) => (id ? (board.project?.team?.[id]?.name ?? id.slice(0, 10)) : "?");
+        return ok(
+          board.decisions
+            .map((d, i) => {
+              const head = `${i + 1}. ${d.decisionId} from ${name(d.askedBy)}${d.answer ? ` — decided by ${name(d.answeredBy)}: ${d.answer}` : " — open"}\n   ${d.question}`;
+              const ctx = d.context ? `\n   context: ${d.context}` : "";
+              const opts = d.options?.length ? `\n${d.options.map((o, j) => `   ${String.fromCharCode(97 + j)}) ${o}`).join("\n")}` : "";
+              return head + ctx + opts;
+            })
+            .join("\n\n"),
+        );
+      }
+      if (!a.answer?.trim()) throw new Error("give an answer: an option letter or your own words");
+      const d = await coord.decide(a.project, a.decision, a.answer);
+      return ok(`Decided ${d.decisionId}: ${d.answer}. The agent that asked is told, and the answer binds the whole team.`);
+    }),
+  );
+
+  server.registerTool(
     "whisper_ask_human",
     {
       description:

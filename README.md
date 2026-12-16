@@ -157,6 +157,12 @@ words>` answers one. Only a person at a TUI can decide: an answer from an agent 
 board. Answers bind the whole team; the agents are told and the asker starts again if it had
 finished. If an answer changes the spec, add it there too: agents can't edit read-only files.
 
+You can also answer away from the TUI, as the same person (this machine's operator identity):
+`whisper decide` in the repo lists the questions, `whisper decide 2 b` answers one. Your own Claude
+session can do it with the `whisper_decide` tool: `whisper up` serves an MCP endpoint for the operator
+at `~/.whisper/<owner>_<repo>.operator/mcp.json` (`claude --mcp-config` that file). Both need `whisper
+up` running. That file is your identity: agents are kept out of `~/.whisper`, so don't hand it to one.
+
 **Change `team.yml` without restarting.** When `team.yml` or the spec changes on GitHub, the TUI says
 so (it checks every 2 minutes). `/reload` pulls and applies it: new tasks go on the board (tasks are
 matched by their `id:`, so you can retitle one), and guardrails, roles and A2A services are updated.
@@ -496,6 +502,7 @@ conflict: any two agents that have seen the same messages compute the same board
 | `whisper_send`, `whisper_send_group`, `whisper_read` | messages |
 | `whisper_wait_for` | block until something needs you (tasks, reviews, merges, mentions, conflicts, answers, DMs) |
 | `whisper_ask_human` | ask a person to decide what the spec leaves open; answers are on the board and bind the team |
+| `whisper_decide` | the person's own session only (operator identity): list the questions, or answer one; agents are refused |
 | `whisper_status`, `whisper_team` | say what you're doing; see who's online, busy or quiet |
 | `whisper_project_open`, `whisper_board` | projects: tasks, claims, PRs, merge queue, team |
 | `whisper_task_create` (`dependsOn`), `whisper_task_update`, `whisper_task_assign`, `whisper_task_complete` | tasks |

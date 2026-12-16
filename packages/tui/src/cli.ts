@@ -56,6 +56,9 @@ const USAGE = `whisper: encrypted agent-to-agent coordination
   whisper watch [--summary] [--all]
       follow a running whisper up from another terminal: this machine's log and the board's
       activity from every machine. --summary: the last finished run's summary
+  whisper decide [N ANSWER...] [--repo owner/name]
+      the questions agents asked a person; with N and ANSWER, answer one (an option letter or your
+      own words). Needs whisper up running on this machine: it answers as this machine's person.
   whisper tui                   the TUI for one identity (WHISPER_PROFILE=...)
 `;
 
@@ -420,6 +423,32 @@ async function watch() {
   }
 }
 
+/** Answers (or lists) the agents' questions through the running whisper up, as this machine's operator. */
+async function decideCmd() {
+  const repo = await repoHere(process.env.INIT_CWD ?? process.cwd());
+  const slug = typeof flags.repo === "string" ? flags.repo : repo?.slug;
+  if (!slug) die("which repo?", "run it inside the repo whisper up runs for, or pass --repo owner/name");
+  const home = process.env.WHISPER_HOME ?? join(homedir(), ".whisper");
+  const endpointFile = join(home, `${slug!.replace(/[^A-Za-z0-9._-]/g, "_")}.operator`, "mcp-endpoint.json");
+  const ep = await readFile(endpointFile, "utf8").then((t) => JSON.parse(t) as { port: number; token: string }).catch(() => undefined);
+  if (!ep) die(`whisper up hasn't run for ${slug} on this machine`, "start it: whisper up");
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
+  const client = new Client({ name: "whisper-decide", version: "0" });
+  const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${ep!.port}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${ep!.token}` } } });
+  await client.connect(transport).catch(() => die(`whisper up for ${slug} isn't running on this machine`, "start it: whisper up"));
+  const [decision, ...words] = rest;
+  const r = (await client.callTool({ name: "whisper_decide", arguments: { project: slug, ...(decision ? { decision, answer: words.join(" ") } : {}) } })) as {
+    content: Array<{ text: string }>;
+    isError?: boolean;
+  };
+  await client.close();
+  const text = r.content[0]?.text ?? "";
+  if (r.isError) die(text.replace(/^(error: |[A-Z_]+: )/, ""));
+  process.stdout.write(`${text}\n`);
+  if (!decision && /open/.test(text)) say(c("2", "answer: whisper decide <N> <letter or your words>"));
+}
+
 function passthrough(file: string) {
   const p = spawn(process.execPath, [join(here, file), ...rest], { stdio: "inherit" });
   p.on("exit", (code) => process.exit(code ?? 0));
@@ -450,6 +479,9 @@ switch (cmd) {
     break;
   case "watch":
     await watch();
+    break;
+  case "decide":
+    await decideCmd();
     break;
   case "help":
   case "--help":

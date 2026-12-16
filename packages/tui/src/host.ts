@@ -131,6 +131,8 @@ export class TeamHost extends Emitter<HostEvents> {
   readonly invites = new Map<string, string>();
   /** The person at this machine's TUI: approves human stages. Agents never get its key. */
   operator?: WhisperAgent;
+  /** MCP for the person's own session, as the operator: whisper_decide, whisper decide. Never given to agents. */
+  operatorMcp?: StableEndpoint;
   /** The A2A agents this machine serves. */
   readonly services = new Map<string, HostedService>();
   /** Recent A2A calls made or served by this machine's identities, newest last. */
@@ -452,6 +454,7 @@ export class TeamHost extends Emitter<HostEvents> {
       if (this.o.worktrees !== false) await this.ensureWorktree(h);
       if (this.policyHash) await agent.setPresence({ policy: this.policyHash });
     }
+    this.operatorMcp = await serveStableMcp(this.operator, this.profilePath("operator"));
     this.operator.on("group", () => void this.changedSoon());
     this.operator.on("message", () => this.boardChanged());
     await this.startServices(env, home, logger);
@@ -678,7 +681,7 @@ export class TeamHost extends Emitter<HostEvents> {
       if (d.answer) {
         if (!first) this.log(`decided ${d.decisionId}: ${d.answer} (${name(d.answeredBy)})`, "good");
       } else {
-        this.log(`question for you (${i + 1}) from ${name(d.askedBy)}: ${d.question}${d.options?.length ? `  ${d.options.map((o, j) => `${String.fromCharCode(97 + j)}) ${o}`).join("  ")}` : ""}  → /decide ${i + 1} ${d.options?.length ? "a|b|…|your words" : "<your answer>"}`, "warn");
+        this.log(`question for you (${i + 1}) from ${name(d.askedBy)}: ${d.question}${d.options?.length ? `  ${d.options.map((o, j) => `${String.fromCharCode(97 + j)}) ${o}`).join("  ")}` : ""}  → /decide ${i + 1} ${d.options?.length ? "a|b|…|your words" : "<your answer>"} (or whisper decide in another terminal)`, "warn");
       }
     });
     await this.wakeAgents(board);
@@ -1161,6 +1164,7 @@ export class TeamHost extends Emitter<HostEvents> {
       await h.mcp.close().catch(() => {});
       await h.agent.stop().catch(() => {});
     }
+    await this.operatorMcp?.close().catch(() => {});
     await this.operator?.stop().catch(() => {});
     clearInterval(this.upstreamTimer);
     for (const s of this.services.values()) {

@@ -6,6 +6,11 @@ import { MemoryBus, MemoryTransport } from "@1claw/whisper-transport-memory";
 import { Coordinator, parseTeam } from "@1claw/whisper-sdk";
 import { TeamHost } from "./host.js";
 import { checkTeam } from "./teamcheck.js";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 const yml = (extra = "", tasks = "  - { id: t1, title: First, assignee: dev }\n") => `
 lead: lead
@@ -69,6 +74,34 @@ describe("whisper up while it runs", () => {
     await until(() => logs.filter((l) => l.startsWith("dev: starting again")).length === 2);
   });
 
+  it("the person answers from their own MCP or the shell (whisper decide); an agent's MCP can't", async () => {
+    const { h, dir, logs, coord } = await host();
+    const board = (await h.board())!;
+    await coord("dev").ask(board.groupId, { question: "Is a lone U+FE0F a word?", options: ["yes", "no"] });
+    await until(() => logs.some((l) => l.includes("question for you (1)")));
+    const call = async (url: string, token: string, args: Record<string, unknown>) => {
+      const client = new Client({ name: "t", version: "0" });
+      await client.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+      const r = (await client.callTool({ name: "whisper_decide", arguments: args })) as { content: Array<{ text: string }>; isError?: boolean };
+      await client.close();
+      return { text: r.content[0]!.text, isError: !!r.isError };
+    };
+    const dev = h.agents.get("dev")!.mcp;
+    const refused = await call(dev.url, dev.token, { project: "acme/x", decision: "1", answer: "a" });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toMatch(/only a person/);
+    const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+    const env = { ...process.env, WHISPER_HOME: join(dir, "home") };
+    const list = await promisify(execFile)(process.execPath, [cli, "decide", "--repo", "acme/x"], { env });
+    expect(list.stdout).toContain("1. D-");
+    expect(list.stdout).toContain("Is a lone U+FE0F a word?");
+    expect(list.stdout).toContain("b) no");
+    const done = await promisify(execFile)(process.execPath, [cli, "decide", "1", "b", "--repo", "acme/x"], { env });
+    expect(done.stdout).toMatch(/Decided D-.*: no/);
+    await until(async () => (await h.board())!.decisions[0]!.answer === "no");
+    await until(() => logs.some((l) => /dev: starting again for new work: decided D-.*: no \(you asked\)/.test(l)));
+  }, 20_000);
+
   it("writes a timeline and, once every task is done, a run summary", async () => {
     const { h, dir, coord } = await host();
     const b = (await h.board())!;
@@ -81,7 +114,9 @@ describe("whisper up while it runs", () => {
     await until(() => summaryText().includes("## Tasks"));
     const summary = summaryText();
     expect(summary).toContain("| t1: First | dev | did it | none |");
-    const timeline = readFileSync(join(dir, ".whisper", "logs", "timeline.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const read = () => readFileSync(join(dir, ".whisper", "logs", "timeline.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    await until(() => read().some((e) => e.kind === "summary")); // appended just after the summary file
+    const timeline = read();
     expect(timeline.some((e) => e.kind === "board" && e.by === "dev" && e.text.includes("done: did it"))).toBe(true);
     expect(timeline.some((e) => e.kind === "summary")).toBe(true);
   });
