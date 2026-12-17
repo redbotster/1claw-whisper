@@ -81,6 +81,22 @@ async function boardIn(dir: string): Promise<string | undefined> {
   return /^board:\s*["']?([a-z0-9][a-z0-9-]*)["']?\s*(#.*)?$/m.exec(t)?.[1];
 }
 
+/** The branches (local and on origin, after a fetch) that have a .whisper/team.yml, by short name, leaving out agents' work branches. */
+async function teamBranches(dir: string): Promise<string[]> {
+  await run("git", ["fetch", "-q", "--prune", "origin"], { cwd: dir, timeout: 30_000 }).catch(() => {});
+  const refs = await git(["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes/origin"], dir).catch(() => "");
+  const found = new Set<string>();
+  for (const ref of refs.split("\n").filter(Boolean)) {
+    if (ref === "refs/remotes/origin/HEAD") continue;
+    const name = ref.replace(/^refs\/heads\//, "").replace(/^refs\/remotes\/origin\//, "");
+    if (found.has(name) || /^(agent|task)\//.test(name)) continue; // agents' work branches carry a copy
+    const has = await run("git", ["cat-file", "-e", `${ref}:.whisper/team.yml`], { cwd: dir }).then(() => true, () => false);
+    if (has) found.add(name);
+  }
+  // Demo branches first, then the rest, each alphabetically.
+  return [...found].sort((a, b) => Number(!a.startsWith("demo/")) - Number(!b.startsWith("demo/")) || a.localeCompare(b));
+}
+
 /** owner/name from a git remote URL. */
 function slugOf(url: string): string | undefined {
   return url.match(/github\.com[:/]([^/]+\/[^/.]+?)(?:\.git)?\/?$/)?.[1];
@@ -124,7 +140,18 @@ async function repoAndTeam(): Promise<{ root: string; slug: string; team: TeamSp
 
   // 2. The team.
   const teamFile = join(root, ".whisper", "team.yml");
-  if (!existsSync(teamFile)) die(`no team file at .whisper/team.yml in ${slug}`, `whisper init ${slug}  (then edit it, commit and push)`);
+  if (!existsSync(teamFile)) {
+    const branch = await git(["branch", "--show-current"], root).catch(() => "");
+    const others = await teamBranches(root);
+    if (others.length) {
+      const list = others.slice(0, 12).map((b) => `\n    ${b}`).join("") + (others.length > 12 ? `\n    … and ${others.length - 12} more` : "");
+      die(
+        `no team file at .whisper/team.yml on ${branch ? `branch ${branch}` : "this checkout"} of ${slug}, but these branches have one:${list}`,
+        `git switch ${others[0]}  (or another one above), then whisper up again`,
+      );
+    }
+    die(`no team file at .whisper/team.yml in ${slug}`, `whisper init ${slug}  (then edit it, commit and push)`);
+  }
   let team: TeamSpec;
   try {
     team = parseTeam(await readFile(teamFile, "utf8"), teamFile);
