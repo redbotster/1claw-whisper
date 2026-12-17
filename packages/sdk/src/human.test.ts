@@ -139,6 +139,8 @@ describe("policy.confirm on the board", () => {
     expect((await c.lead!.board(gid)).rejected.some((r) => /without a signed receipt/.test(r.reason))).toBe(true);
     await c.op!.stageResult(gid, 8, "human", true, "", { proof: oc.proof() });
     await until(async () => (await c.lead!.board(gid)).prs[1]!.stages.some((s) => s.via === "1claw"));
+    expect((await c.lead!.board(gid)).prs[1]!.stages.find((s) => s.via === "1claw")!.confirmation).toEqual({ via: "1claw", approvalId: "apr_1", decidedBy: oc.approver, authMethod: "passkey" });
+    expect((await c.lead!.board(gid)).prs[0]!.stages.at(-1)!.confirmation).toEqual({ via: "passkey", credentialId: pk.key.credentialId });
   });
 
   it("with tui allowed (the default), the TUI still works without a proof", async () => {
@@ -223,8 +225,8 @@ describe("1Claw approval receipts", () => {
     const oc = softOneClaw();
     const bare = { kind: "1claw" as const, approvalId: "apr_1" };
     expect(checkHumanProof({ confirm: ["1claw"], keys: [], action, proof: bare, oneclaw: oc.trust })).toMatchObject({ ok: false, reason: /without a signed receipt/ });
-    expect(checkHumanProof({ confirm: ["1claw"], keys: [], action, proof: { ...bare, receipt: oc.receipt(action, "apr_1") }, oneclaw: oc.trust })).toEqual({ ok: true, via: "1claw" });
-    expect(checkHumanProof({ confirm: ["tui", "1claw"], keys: [], action, proof: bare, oneclaw: oc.trust })).toEqual({ ok: true, via: "tui" });
+    expect(checkHumanProof({ confirm: ["1claw"], keys: [], action, proof: { ...bare, receipt: oc.receipt(action, "apr_1") }, oneclaw: oc.trust })).toMatchObject({ ok: true, via: "1claw", confirmation: { via: "1claw", approvalId: "apr_1", decidedBy: oc.approver } });
+    expect(checkHumanProof({ confirm: ["tui", "1claw"], keys: [], action, proof: bare, oneclaw: oc.trust })).toEqual({ ok: true, via: "tui", confirmation: { via: "tui" } });
   });
 
   it("policy.oneclaw is parsed and checked", () => {

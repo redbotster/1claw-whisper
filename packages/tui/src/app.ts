@@ -46,7 +46,7 @@ const HOST_HELP = [
   "/confirm [cancel <n>]      what waits for your passkey or 1Claw confirmation; cancel one (nothing is sent)",
   "/reopen <task> [--deps]    open a finished task again (its team.yml id or task id), --deps: and what depends on it",
   "/reload                    git pull and apply team.yml now: new tasks, guardrails, A2A services (no restart)",
-  "/summary                   the summary of the last finished run (also: whisper watch --summary)",
+  "/summary                   the current run's summary (rebuilt from the board once every task is done; also: whisper watch --summary)",
   "/a2a allow <name>          run an A2A service's command from team.yml on this machine (asked once per command)",
   "/a2a invite [name]         a code an outside whisper-a2a bridge joins to call a2a: services (or name)",
   "/a2a join <code> [agent]   let a local agent (default: this machine's first) call an outside A2A agent",
@@ -719,6 +719,9 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
         if (!host) throw new Error("/summary is for whisper up");
         const { readdir, readFile: rf } = await import("node:fs/promises");
         const dir = join(host.o.repoDir, ".whisper", "logs");
+        // A finished run is summed up fresh from the board (so it shows what this version records).
+        const b = await host.board();
+        if (b?.tasks.length && b.tasks.every((t) => ["done", "rejected", "failed"].includes(t.status)) && !b.prs.some((p) => p.state !== "merged")) await host.writeSummary(b);
         const last = (await readdir(dir).catch(() => [] as string[])).filter((f) => /^summary-.*\.md$/.test(f)).sort().at(-1);
         if (!last) return notice("No finished run yet: the summary is written when every task is done.", "gray");
         leaveAlt();

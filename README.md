@@ -236,8 +236,10 @@ want them to start from scratch.
 **Follow a run from anywhere.** `whisper watch`, in the repo on a machine running `whisper up`, follows
 that machine's log and the board's activity from every machine: claims, PRs, reviews, decisions,
 merges. When every task is done, `whisper up` writes a summary to `.whisper/logs/summary-*.md`: what
-each task produced and took, who approved each PR and what they ran, what a person decided, and A2A
-calls. `whisper watch --summary` or `/summary` shows the latest one.
+each task produced and took, who approved each PR and what they ran, what a person decided and how
+they confirmed it (TUI, passkey, or 1Claw approval id), how long questions waited, and A2A calls. It
+covers this run: the tasks added since every earlier task had finished. `whisper watch --summary` shows
+the latest one; `/summary` rebuilds it from the board first.
 
 **Check the setup before it runs.** `whisper check` (in the repo) checks the machine and then
 `team.yml` for problems that would only show mid-run: a task whose files its assignee may not claim or

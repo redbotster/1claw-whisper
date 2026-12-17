@@ -36,6 +36,17 @@ export interface OneClawProof {
   receipt?: string;
 }
 
+/** What a board keeps about a checked confirmation, to show how a person confirmed. */
+export interface Confirmation {
+  via: ConfirmMethod;
+  /** 1Claw: the approval, who decided (1Claw user id) and the step-up, from the checked receipt. */
+  approvalId?: string;
+  decidedBy?: string;
+  authMethod?: string;
+  /** Passkey: which one signed. */
+  credentialId?: string;
+}
+
 /** How a person may confirm. tui: typing in the TUI is enough (no proof). */
 export type ConfirmMethod = "tui" | "passkey" | "1claw";
 export const CONFIRM_METHODS: readonly ConfirmMethod[] = ["tui", "passkey", "1claw"];
@@ -152,20 +163,21 @@ export function checkHumanProof(o: {
   action: HumanAction;
   proof: HumanProof | undefined;
   oneclaw?: OneClawTrust;
-}): { ok: true; via: ConfirmMethod } | { ok: false; reason: string } {
+}): { ok: true; via: ConfirmMethod; confirmation: Confirmation } | { ok: false; reason: string } {
   const { proof } = o;
-  if (!proof) return o.confirm.includes("tui") ? { ok: true, via: "tui" } : { ok: false, reason: `needs a person's confirmation (${o.confirm.join(" or ")})` };
-  if (!o.confirm.includes(proof.kind)) return o.confirm.includes("tui") ? { ok: true, via: "tui" } : { ok: false, reason: `the team doesn't accept ${proof.kind} confirmations (policy.confirm: ${o.confirm.join(", ")})` };
+  const tui = { ok: true as const, via: "tui" as const, confirmation: { via: "tui" as const } };
+  if (!proof) return o.confirm.includes("tui") ? tui : { ok: false, reason: `needs a person's confirmation (${o.confirm.join(" or ")})` };
+  if (!o.confirm.includes(proof.kind)) return o.confirm.includes("tui") ? tui : { ok: false, reason: `the team doesn't accept ${proof.kind} confirmations (policy.confirm: ${o.confirm.join(", ")})` };
   if (proof.kind === "1claw") {
     // Only a receipt is checkable here. Without one (or with a bad one) it is the operator's word, like the TUI.
     const v = proof.receipt ? verifyOneClawReceipt(proof.receipt, { approvalId: proof.approvalId, action: o.action, trust: o.oneclaw }) : { ok: false as const, reason: "1Claw approval without a signed receipt" };
-    if (v.ok) return { ok: true, via: "1claw" };
-    return o.confirm.includes("tui") ? { ok: true, via: "tui" } : v;
+    if (v.ok) return { ok: true, via: "1claw", confirmation: { via: "1claw", approvalId: proof.approvalId, decidedBy: v.receipt.decided_by, authMethod: v.receipt.auth_method } };
+    return o.confirm.includes("tui") ? tui : v;
   }
   const key = o.keys.find((k) => k.credentialId === proof.credentialId);
   if (!key) return { ok: false, reason: "signed with a passkey this person hasn't registered" };
   const v = verifyPasskey(proof, key, o.action);
-  return v.ok ? { ok: true, via: "passkey" } : v;
+  return v.ok ? { ok: true, via: "passkey", confirmation: { via: "passkey", credentialId: key.credentialId } } : v;
 }
 
 // ---- 1Claw approval receipts (https://1claw.co/docs/treasury/approval-receipts) ----

@@ -1,7 +1,7 @@
 import { randomBytes, toB64u, WhisperError } from "@1claw/whisper-core";
 import type { GroupInfo, StoredMessage, WhisperAgent } from "./agent.js";
 import { branchFor, confirmMethods, globMatch, type StageSpec, type TeamPolicy } from "./policy.js";
-import { checkHumanProof, readPasskeyKey, readProof, type ConfirmMethod, type HumanAction, type HumanProof, type PasskeyKey } from "./human.js";
+import { checkHumanProof, readPasskeyKey, readProof, type Confirmation, type ConfirmMethod, type HumanAction, type HumanProof, type PasskeyKey } from "./human.js";
 import { MessageTypes, type TaskArtifact, type TaskRequestBody, type TaskResultBody, type TaskStatus, type TaskUpdateBody } from "./protocol.js";
 
 /**
@@ -166,6 +166,8 @@ export interface BoardDecision extends DecisionAskBody {
   answeredAt?: number;
   /** How the person confirmed the answer. */
   answeredVia?: ConfirmMethod;
+  /** The checked confirmation: 1Claw approval id and approver, or the passkey that signed. */
+  confirmation?: Confirmation;
 }
 
 export interface PrMergedBody {
@@ -229,7 +231,7 @@ export interface BoardPr {
   deletions?: number;
   /** When the PR was last (re)announced: reviews and stages older than this are stale. */
   pushedAt: number;
-  stages: Array<{ stage: StageName; by: string; at: number; ok: boolean; summary?: string; head?: string; via?: ConfirmMethod }>;
+  stages: Array<{ stage: StageName; by: string; at: number; ok: boolean; summary?: string; head?: string; via?: ConfirmMethod; confirmation?: Confirmation }>;
 }
 
 /** One gate a PR must pass before it merges, in policy order. */
@@ -606,6 +608,7 @@ export function foldBoard(group: GroupInfo, history: StoredMessage[], now = Date
           break;
         }
         let via: ConfirmMethod | undefined;
+        let confirmation: Confirmation | undefined;
         const head = typeof b.head === "string" ? b.head.slice(0, 64) : undefined;
         if (b.stage === "human") {
           const c = checkHumanProof({ confirm: confirmMethods(board.project?.policy), keys: board.operatorKeys[m.from] ?? [], action: { kind: "stage", group: group.id, number: b.number, ok: b.ok, head }, proof: readProof(b.proof), oneclaw: board.project?.policy?.oneclaw });
@@ -614,8 +617,9 @@ export function foldBoard(group: GroupInfo, history: StoredMessage[], now = Date
             break;
           }
           via = c.via;
+          if (c.via !== "tui") confirmation = c.confirmation;
         }
-        pr.stages.push({ stage: b.stage, by: m.from, at: m.ts, ok: b.ok, summary: typeof b.summary === "string" ? b.summary.slice(0, 500) : undefined, ...(head ? { head } : {}), ...(via ? { via } : {}) });
+        pr.stages.push({ stage: b.stage, by: m.from, at: m.ts, ok: b.ok, summary: typeof b.summary === "string" ? b.summary.slice(0, 500) : undefined, ...(head ? { head } : {}), ...(via ? { via } : {}), ...(confirmation ? { confirmation } : {}) });
         pr.updatedAt = m.ts;
         act(s, `#${b.number} ${b.stage} ${b.ok ? "passed" : "failed"}${b.summary ? `: ${b.summary}` : ""}`);
         break;
@@ -688,6 +692,7 @@ export function foldBoard(group: GroupInfo, history: StoredMessage[], now = Date
         }
         const answer = b.answer.slice(0, 2000);
         let answeredVia: ConfirmMethod | undefined;
+        let confirmation: Confirmation | undefined;
         if (hasOperators) {
           const c = checkHumanProof({ confirm: confirmMethods(board.project?.policy), keys: board.operatorKeys[m.from] ?? [], action: { kind: "decide", group: group.id, decisionId: b.decisionId, answer }, proof: readProof(b.proof), oneclaw: board.project?.policy?.oneclaw });
           if (!c.ok) {
@@ -695,8 +700,9 @@ export function foldBoard(group: GroupInfo, history: StoredMessage[], now = Date
             break;
           }
           answeredVia = c.via;
+          if (c.via !== "tui") confirmation = c.confirmation;
         }
-        Object.assign(d, { answer, option: Number.isInteger(b.option) ? b.option : undefined, answeredBy: m.from, answeredAt: m.ts, ...(answeredVia ? { answeredVia } : {}) });
+        Object.assign(d, { answer, option: Number.isInteger(b.option) ? b.option : undefined, answeredBy: m.from, answeredAt: m.ts, ...(answeredVia ? { answeredVia } : {}), ...(confirmation ? { confirmation } : {}) });
         act(s, `decided ${b.decisionId}: ${b.answer.slice(0, 120)}`);
         break;
       }

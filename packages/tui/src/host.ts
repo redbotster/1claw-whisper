@@ -698,6 +698,15 @@ export class TeamHost extends Emitter<HostEvents> {
   private lastSummary?: string;
   /** Whether this host has seen the board with work left: a summary is written only when a run ends while it watches. */
   private sawUnfinished = false;
+  /** Writes the current run's summary from the board; returns the file. */
+  async writeSummary(board?: Board): Promise<string | undefined> {
+    const b = board ?? (await this.board());
+    if (!b?.tasks.length) return undefined;
+    const file = join(this.o.repoDir, ".whisper", "logs", `summary-${new Date().toISOString().replace(/[:.]/g, "-")}.md`);
+    await writeFile(file, runSummary(b, { a2a: this.a2aCalls, machine: this.o.machine }));
+    return file;
+  }
+
   /** After board changes: tell the person about questions, log activity, wake agents with new work, sum up a finished run. */
   private async afterBoard() {
     if (this.stopping) return;
@@ -736,8 +745,7 @@ export class TeamHost extends Emitter<HostEvents> {
       this.lastSummary ??= await readFile(keyFile, "utf8").catch(() => "");
       if (key !== this.lastSummary) {
         this.lastSummary = key;
-        const file = join(this.o.repoDir, ".whisper", "logs", `summary-${new Date().toISOString().replace(/[:.]/g, "-")}.md`);
-        await writeFile(file, runSummary(board, { a2a: this.a2aCalls, machine: this.o.machine }));
+        const file = (await this.writeSummary(board))!; // finished means there are tasks
         await writeFile(keyFile, key);
         this.log(`run finished: every task is done. Summary: ${relative(this.o.repoDir, file)} (whisper watch --summary)`, "good");
         this.timeline({ kind: "summary", file });
