@@ -59,7 +59,7 @@ export interface PendingConfirm {
   /** The 1Claw approval, once created. */
   approvalId?: string;
   at: number;
-  /** Who asked: the TUI, or a client of the operator's MCP endpoint (an assistant, a script, whisper decide). */
+  /** Who asked: the TUI, or a client of the operator's MCP endpoint (an assistant, a script, whisp decide). */
   from: "tui" | "remote";
 }
 
@@ -131,7 +131,7 @@ export interface HostedService {
   bridge: A2ABridge;
   calls: number;
   last?: A2ACall & { at: number; by: string };
-  /** The process running it (a2a.<name>.command), when whisper up starts it. */
+  /** The process running it (a2a.<name>.command), when whisp up starts it. */
   proc?: ChildProcess;
   /** Why its command isn't running, e.g. waiting for the person here to allow it. */
   why?: string;
@@ -158,7 +158,7 @@ export class TeamHost extends Emitter<HostEvents> {
   readonly invites = new Map<string, string>();
   /** The person at this machine's TUI: approves human stages. Agents never get its key. */
   operator?: WhisperAgent;
-  /** MCP for the person's own session, as the operator: whisper_decide, whisper decide. Never given to agents. */
+  /** MCP for the person's own session, as the operator: whisper_decide, whisp decide. Never given to agents. */
   operatorMcp?: StableEndpoint;
   /** Human actions waiting for the person's confirmation. */
   readonly confirmations = new Map<string, PendingConfirm & { cancel: () => void }>();
@@ -196,10 +196,10 @@ export class TeamHost extends Emitter<HostEvents> {
     this.timeline({ kind: "log", level, text });
   }
 
-  // ---------------------------------------------------------------- timeline (whisper watch)
+  // ---------------------------------------------------------------- timeline (whisp watch)
 
   private timelineFile?: string;
-  /** One line per event, for `whisper watch`: this machine's log, and board activity from every machine. */
+  /** One line per event, for `whisp watch`: this machine's log, and board activity from every machine. */
   private timeline(e: Record<string, unknown>) {
     if (!this.timelineFile) return;
     void appendFile(this.timelineFile, `${JSON.stringify({ at: Date.now(), machine: this.o.machine, ...e })}\n`).catch(() => undefined);
@@ -465,7 +465,7 @@ export class TeamHost extends Emitter<HostEvents> {
         // partial line
       }
     }
-    this.timeline({ kind: "start", text: `whisper up on ${this.o.machine}: ${this.local.join(", ")}` });
+    this.timeline({ kind: "start", text: `whisp up on ${this.o.machine}: ${this.local.join(", ")}` });
     if (this.o.worktrees !== false) await this.prepareGit();
     const logger = (name: string) => ({ debug: () => {}, warn: (m: string) => (/^(logos|waku): (history|backfill)|WHISPER_PASSPHRASE/.test(m) ? undefined : this.log(`${name}: ${m}`, "warn")) });
     const opName = operatorName(this.o.machine);
@@ -571,7 +571,7 @@ export class TeamHost extends Emitter<HostEvents> {
     const who = (t: TeamSpec) => JSON.stringify([t.lead, Object.entries(t.agents).map(([n, a]) => [n, a.machine]).sort()]);
     if (who(prev) !== who(next)) throw new Error("team.yml changes who is on the team (agents, machines or the lead): /restart to apply that");
     if (next.project && next.project.toLowerCase() !== this.o.slug.toLowerCase()) throw new Error(`team.yml is for ${next.project}, not ${this.o.slug}`);
-    if ((next.board ?? "") !== (prev.board ?? "")) throw new Error(`team.yml now names board ${next.board ?? "(none)"}, not ${prev.board ?? "(none)"} (another branch checked out?): restart whisper up for that board`);
+    if ((next.board ?? "") !== (prev.board ?? "")) throw new Error(`team.yml now names board ${next.board ?? "(none)"}, not ${prev.board ?? "(none)"} (another branch checked out?): restart whisp up for that board`);
     const out: string[] = [];
     this.o.team = next;
     const newTasks = next.tasks.filter((t) => !prev.tasks.some((p) => p.id === t.id));
@@ -642,7 +642,7 @@ export class TeamHost extends Emitter<HostEvents> {
     const add = [".whisper/work/", ".whisper/logs/"].filter((l) => !cur.split("\n").includes(l));
     if (add.length) {
       await mkdir(join(this.o.repoDir, common, "info"), { recursive: true });
-      await appendFile(exclude, `${cur && !cur.endsWith("\n") ? "\n" : ""}# whisper up\n${add.join("\n")}\n`);
+      await appendFile(exclude, `${cur && !cur.endsWith("\n") ? "\n" : ""}# whisp up\n${add.join("\n")}\n`);
     }
   }
 
@@ -742,7 +742,7 @@ export class TeamHost extends Emitter<HostEvents> {
       if (d.answer) {
         if (!first) this.log(`decided ${d.decisionId}: ${d.answer} (${name(d.answeredBy)})`, "good");
       } else {
-        this.log(`question for you (${i + 1}) from ${name(d.askedBy)}: ${d.question}${d.options?.length ? `  ${d.options.map((o, j) => `${String.fromCharCode(97 + j)}) ${o}`).join("  ")}` : ""}  → /decide ${i + 1} ${d.options?.length ? "a|b|…|your words" : "<your answer>"} (or whisper decide in another terminal)`, "warn");
+        this.log(`question for you (${i + 1}) from ${name(d.askedBy)}: ${d.question}${d.options?.length ? `  ${d.options.map((o, j) => `${String.fromCharCode(97 + j)}) ${o}`).join("  ")}` : ""}  → /decide ${i + 1} ${d.options?.length ? "a|b|…|your words" : "<your answer>"} (or whisp decide in another terminal)`, "warn");
       }
     });
     await this.wakeAgents(board);
@@ -760,7 +760,7 @@ export class TeamHost extends Emitter<HostEvents> {
         this.lastSummary = key;
         const file = (await this.writeSummary(board))!; // finished means there are tasks
         await writeFile(keyFile, key);
-        this.log(`run finished: every task is done. Summary: ${relative(this.o.repoDir, file)} (whisper watch --summary)`, "good");
+        this.log(`run finished: every task is done. Summary: ${relative(this.o.repoDir, file)} (whisp watch --summary)`, "good");
         this.timeline({ kind: "summary", file });
       }
     }
@@ -808,7 +808,7 @@ export class TeamHost extends Emitter<HostEvents> {
 
   /**
    * Answers a question as this machine's person. From the TUI it is sent at once when the policy accepts the
-   * TUI; otherwise (and always for a remote client: an assistant on the operator's MCP endpoint, whisper decide)
+   * TUI; otherwise (and always for a remote client: an assistant on the operator's MCP endpoint, whisp decide)
    * the person confirms first, with a passkey here or in 1Claw. Returns at once with where to confirm.
    */
   async humanDecide(ref: string, answer: string, from: "tui" | "remote"): Promise<{ text: string; pending?: PendingConfirm; done: Promise<BoardDecision> }> {
@@ -857,7 +857,7 @@ export class TeamHost extends Emitter<HostEvents> {
 
   private pendingText(p: PendingConfirm) {
     return p.via === "passkey"
-      ? `Not sent yet. The person confirms it on this machine with their passkey: ${p.url} (opened in their browser). It is sent the moment they do; the TUI and whisper watch show it. Don't ask again.`
+      ? `Not sent yet. The person confirms it on this machine with their passkey: ${p.url} (opened in their browser). It is sent the moment they do; the TUI and whisp watch show it. Don't ask again.`
       : `Not sent yet. The person approves it in 1Claw (dashboard or mobile app${p.approvalId ? `, approval ${p.approvalId}` : ""}). It is sent the moment they do. Don't ask again.`;
   }
 
@@ -892,10 +892,10 @@ export class TeamHost extends Emitter<HostEvents> {
     const usePasskey = methods.includes("passkey") && keys.length > 0;
     const use1claw = !usePasskey && methods.includes("1claw") && !!this.oneclaw;
     if (!usePasskey && !use1claw) {
-      const ways = [methods.includes("passkey") && "a passkey (/passkey add in the TUI)", methods.includes("1claw") && "1Claw (set ONECLAW_AGENT_API_KEY for whisper up)"].filter(Boolean).join(" or ");
+      const ways = [methods.includes("passkey") && "a passkey (/passkey add in the TUI)", methods.includes("1claw") && "1Claw (set ONECLAW_AGENT_API_KEY for whisp up)"].filter(Boolean).join(" or ");
       throw new Error(
         from === "remote"
-          ? `this needs the person's confirmation, and none is set up on ${this.o.machine}: ${ways ? `set up ${ways}, or ` : ""}${methods.includes("tui") ? "do it in the whisper up TUI" : "change policy.confirm"}`
+          ? `this needs the person's confirmation, and none is set up on ${this.o.machine}: ${ways ? `set up ${ways}, or ` : ""}${methods.includes("tui") ? "do it in the whisp up TUI" : "change policy.confirm"}`
           : `the team's policy (confirm: ${methods.join(", ")}) needs ${ways || "a confirmation this machine can't give"}`,
       );
     }
@@ -1060,7 +1060,7 @@ export class TeamHost extends Emitter<HostEvents> {
           const theirs = pres.find((x) => x.agentId === pr.author)?.policy;
           if (theirs && theirs !== this.policyHash) {
             st.ready = st.ready.filter((x) => x !== n);
-            st.waiting[String(n)] = `its author's machine enforces a different policy (${theirs}, here ${this.policyHash}): git pull and restart whisper up there`;
+            st.waiting[String(n)] = `its author's machine enforces a different policy (${theirs}, here ${this.policyHash}): git pull and restart whisp up there`;
           }
         }
       }
@@ -1131,7 +1131,7 @@ export class TeamHost extends Emitter<HostEvents> {
       await this.join(this.o.joinCode);
     } else {
       const leadMachine = this.o.team.agents[this.o.team.lead]!.machine;
-      this.log(`Not paired yet. On ${leadMachine} (the lead's machine) run \`whisper up\`: it prints a code. Then type /join <code> here.`, "warn");
+      this.log(`Not paired yet. On ${leadMachine} (the lead's machine) run \`whisp up\`: it prints a code. Then type /join <code> here.`, "warn");
     }
   }
 
@@ -1141,7 +1141,7 @@ export class TeamHost extends Emitter<HostEvents> {
     for (const c of await this.primary.agent.contacts()) if (this.isTeamName(c.alias ?? "") && c.trust === "verified" && !share.some((x) => x.id === c.card.id)) share.push(c.card);
     const inv = await createInvite(this.primary.agent, { label: `${this.o.slug} @${machine}`, share });
     this.invites.set(machine, inv.code);
-    const command = `whisper up --repo ${this.o.slug} --machine ${machine} --join ${inv.code}`;
+    const command = `whisp up --repo ${this.o.slug} --machine ${machine} --join ${inv.code}`;
     this.emit("invite", { machine, code: inv.code, command });
     this.log(`Pair ${machine}: run there  ${command}`, "good");
     this.changed();

@@ -13,7 +13,8 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "whisper": "./dist/cli.js",
+    "whisp": "./dist/cli.js",
+    "whisp-link": "./dist/cli.js",
     "whisper-tui": "./dist/bin.js",
     "whisper-doctor": "./dist/doctor.js"
   },

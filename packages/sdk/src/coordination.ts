@@ -806,7 +806,7 @@ export class Coordinator {
   private async group(ref: string): Promise<GroupInfo> {
     const g = (await this.agent.group(ref)) ?? (await this.agent.groups()).find((x) => x.name === ref);
     if (!g) {
-      // A board key (owner/name or owner/name#board): the newest generation (whisper up --fresh opens the next).
+      // A board key (owner/name or owner/name#board): the newest generation (whisp up --fresh opens the next).
       const gens = (await this.agent.groups()).map((x) => [x, boardGeneration(x.name, ref)] as const).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
       if (gens.length) return gens[0]![0];
       const byRepo = [];
@@ -836,7 +836,7 @@ export class Coordinator {
   }
 
   /** Creates a project group for a repo and invites collaborators. Pass a team to enforce roles. */
-  /** Opens a project board. `name`: the group's name (default the repo; whisper up uses its board key, e.g. "owner/name#demo@2"). */
+  /** Opens a project board. `name`: the group's name (default the repo; whisp up uses its board key, e.g. "owner/name#demo@2"). */
   async openProject(o: { repo: string; name?: string; members: string[]; description?: string; defaultBranch?: string; conventions?: string; team?: TeamByName; policy?: TeamPolicy }): Promise<Board> {
     if (!/^[\w.-]+\/[\w.-]+$/.test(o.repo)) throw new WhisperError("MALFORMED", 'repo must look like "owner/name"');
     const t = o.team ? await this.teamById(o.team) : undefined;

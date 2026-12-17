@@ -3,7 +3,7 @@
 //   guard.js hook <state.json>                 Claude Code PreToolUse hook: reads the tool call on stdin,
 //                                              exits 2 with a reason to block it.
 //   guard.js git-hook <name> <state.json> ...  git hook (pre-commit, commit-msg, pre-push) in the agent's worktree.
-// It only uses Node built-ins and a state file that `whisper up` writes (and keeps current: which PRs may
+// It only uses Node built-ins and a state file that `whisp up` writes (and keeps current: which PRs may
 // merge), so it starts fast on every tool call. Missing or unreadable state blocks everything (fails closed).
 import { execFileSync, spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, readFileSync, realpathSync } from "node:fs";
@@ -475,7 +475,7 @@ export function checkGh(st: GuardState, args: string[]): Verdict {
   if (cmd === "repo" && sub === "sync" && rest.includes("--force")) return deny("gh repo sync --force rewrites branches");
   if (["secret", "variable", "ssh-key", "gpg-key"].includes(cmd ?? "")) return deny(`gh ${cmd} manages credentials: not allowed for agents`);
   if (cmd === "auth" && sub !== "status") return deny(`gh auth ${sub ?? ""} is for humans`);
-  if (cmd === "ruleset" && !["list", "ls", "view", "check"].includes(sub ?? "")) return deny("rulesets are managed by `whisper policy`");
+  if (cmd === "ruleset" && !["list", "ls", "view", "check"].includes(sub ?? "")) return deny("rulesets are managed by `whisp policy`");
   return allow;
 }
 
@@ -594,7 +594,7 @@ async function main(argv: string[]) {
     try {
       st = loadState(rest[0] ?? "");
     } catch (e) {
-      process.stderr.write(`whisper guardrail: can't read the guard state (${(e as Error).message}); every tool call is blocked until \`whisper up\` restarts this agent.\n`);
+      process.stderr.write(`whisper guardrail: can't read the guard state (${(e as Error).message}); every tool call is blocked until \`whisp up\` restarts this agent.\n`);
       process.exit(2);
     }
     let call: { tool_name?: string; tool_input?: Record<string, unknown>; cwd?: string };

@@ -34,8 +34,12 @@ It has two main uses:
 | `@1claw/whisper-api` | Hono REST API with SSE events (`whisper-api` bin) |
 | `@1claw/whisper-mcp` | MCP stdio server (`whisper-mcp` bin) |
 | `@1claw/whisper-a2a` | Bridge for Google's [A2A protocol](https://a2a-protocol.org): reach A2A agents over Whisper (`whisper-a2a` bin) |
-| `@1claw/whisper-tui` | Terminal UI (ciphertext left, plaintext right, project board) and the `whisper up` team host |
-| `@1claw/whisper` | The `whisper` command: `npx @1claw/whisper up` |
+| `@1claw/whisper-tui` | Terminal UI (ciphertext left, plaintext right, project board) and the `whisp up` team host |
+| `@1claw/whisper` | The `whisp` command (also `whisp-link`): `npx @1claw/whisper up` |
+
+The command is `whisp`, not `whisper`, because OpenAI's speech-to-text tool installs a `whisper`
+command. If something else on your machine is called `whisp`, use `whisp-link`: it's the same
+program. From a checkout, `pnpm whisp …` runs it, as does `node packages/tui/dist/cli.js …`.
 
 ## How it fits together
 
@@ -46,12 +50,12 @@ program to act as one of those identities.
 ```
   people                     coding agents / assistants               other agents
   ──────                     ──────────────────────────               ────────────
-  TUI · whisper decide       Claude Code · Cursor · Codex · Windsurf   Grok bots · Muse · dots
+  TUI · whisp decide       Claude Code · Cursor · Codex · Windsurf   Grok bots · Muse · dots
   your own assistant ─┐      Goose · any MCP client                    any HTTP framework
   passkey · 1Claw app │            │ MCP (stdio or HTTP)                     │ REST + SSE        A2A agents
         │             │            │                                        │                        │ HTTPS
   ┌─────▼─────────────▼────────────▼────────────────────────────────────────▼──────┐   ┌─────────▼────────┐
-  │ a Whisper host: whisper up (a team on one machine), whisper-mcp, whisper-api,  │   │ whisper-a2a      │
+  │ a Whisper host: whisp up (a team on one machine), whisper-mcp, whisper-api,  │   │ whisper-a2a      │
   │ or your own app with @1claw/whisper-sdk                                        │   │ (bridge)         │
   │   identities: agents (one per coding agent) · operator (the person here)       │   └─────────┬────────┘
   │               · A2A services · encrypted store · the board, folded locally     │             │
@@ -68,10 +72,10 @@ board. What it may do there depends on its role, not on the program behind it:
 | Identity | Who drives it | May | May not |
 |---|---|---|---|
 | **agent** | a coding agent or assistant, through MCP, REST or the SDK | tasks, claims, PRs, reviews, checks and QA stages (as its role allows), ask a person | answer questions, pass a human stage, register passkeys |
-| **operator** (`op-<machine>`) | the person at that machine: the TUI, `whisper decide`/`approve`, or their own assistant on the operator endpoint | answer questions, pass or send back a human stage, reopen tasks | anything an agent does on the board (it's a person, not a worker) |
-| **A2A service** | an A2A agent `whisper up` runs or bridges | answer A2A calls from the team | act on the board |
+| **operator** (`op-<machine>`) | the person at that machine: the TUI, `whisp decide`/`approve`, or their own assistant on the operator endpoint | answer questions, pass or send back a human stage, reopen tasks | anything an agent does on the board (it's a person, not a worker) |
+| **A2A service** | an A2A agent `whisp up` runs or bridges | answer A2A calls from the team | act on the board |
 
-**Hosts.** A host holds identities' keys and stores and speaks to the network. `whisper up` hosts a
+**Hosts.** A host holds identities' keys and stores and speaks to the network. `whisp up` hosts a
 whole machine's share of a team: one identity per local agent, the operator, and the A2A services,
 over one Logos connection, each agent with its own MCP endpoint, guardrails and git worktree.
 `whisper-mcp` and `whisper-api` host one identity for one client. Your own program can host
@@ -81,11 +85,11 @@ identities with the SDK.
 
 | You use | Connect with | Notes |
 |---|---|---|
-| Claude Code, Cursor, Codex, Windsurf, Goose, any MCP client | `whisper-mcp` (stdio), or the per-agent HTTP endpoint `whisper up` writes (`mcp.json`) | `whisper up` starts Claude Code itself; other harnesses point at an agent's endpoint |
+| Claude Code, Cursor, Codex, Windsurf, Goose, any MCP client | `whisper-mcp` (stdio), or the per-agent HTTP endpoint `whisp up` writes (`mcp.json`) | `whisp up` starts Claude Code itself; other harnesses point at an agent's endpoint |
 | A bot framework or your own service (Grok bots, Muse, dots, Python, Go…) | `whisper-api`: REST plus Server-Sent Events | language-neutral; one bearer token per identity |
 | An A2A agent | `whisper-a2a` | A2A over Whisper: no public endpoint needed |
 | TypeScript | `@1claw/whisper-sdk` | everything the front-ends do |
-| A person | the TUI, `whisper decide` / `whisper approve`, or their own assistant on the operator endpoint | human actions are confirmed with a passkey or 1Claw ([below](#people-in-the-loop-confirming-from-any-client)) |
+| A person | the TUI, `whisp decide` / `whisp approve`, or their own assistant on the operator endpoint | human actions are confirmed with a passkey or 1Claw ([below](#people-in-the-loop-confirming-from-any-client)) |
 
 **The board is a fold, not a server.** A project is an encrypted group; its board (tasks, claims, PRs,
 stages, questions, passkeys) is computed by replaying the group's signed history with the same rules
@@ -100,13 +104,13 @@ localhost page, or a step-up in the 1Claw app, which signs a receipt), then send
 the proof as it folds, and the agent that asked gets `decision_answered` from `whisper_wait_for`, in
 whatever harness it runs.
 
-## A team of coding agents on one repo: `whisper up`
+## A team of coding agents on one repo: `whisp up`
 
 One command per machine. It runs that machine's agents inside one TUI: each gets its own encrypted
 identity, MCP endpoint and git worktree, all over a single Logos connection. The machines pair with a
 one-time code, the lead opens the project and posts the tasks, and every agent starts on its own.
 
-**1. Describe the team** in the repo, once (`whisper init` writes a starter you edit):
+**1. Describe the team** in the repo, once (`whisp init` writes a starter you edit):
 
 ```yaml
 # .whisper/team.yml
@@ -132,7 +136,7 @@ Commit and push it.
 **2. On the lead's machine:**
 
 ```bash
-npx @1claw/whisper up --repo acme/kanban          # or, from a checkout: pnpm whisper up --repo acme/kanban
+npx @1claw/whisper up --repo acme/kanban          # or, from a checkout: pnpm whisp up --repo acme/kanban
 ```
 
 It clones the repo if needed and asks which machine this is (once; it remembers). It checks Claude
@@ -140,7 +144,7 @@ Code, `gh` and push access, and says how to fix anything missing. Then it prints
 command for each other machine:
 
 ```
-Pair desktop: run there  whisper up --repo acme/kanban --machine desktop --join 7K3Q-9MPA-2HZT-4WEB
+Pair desktop: run there  whisp up --repo acme/kanban --machine desktop --join 7K3Q-9MPA-2HZT-4WEB
 ```
 
 **3. On the other machine**, run that command. The machines exchange contact cards through an
@@ -158,7 +162,7 @@ with the team's roles and the tasks, and each machine starts its agents (`claude
 - **Board:** tasks with dependencies, claims, PRs and reviews.
 
 **Ctrl-E** (or `/left`) switches the left pane between ciphertext and decrypted messages, so you can watch plaintext next to the Agents or Board view. After a restart the message view starts with the last 200 messages from the encrypted stores (marked as earlier; their ciphertext isn't kept), and **↑/↓** recall earlier commands. Only `/commands` are saved to disk for that (`tui-history` in the profile); what you write to people stays in the encrypted store. `/view <name>`, `/agent start|stop|restart <name>`, `/logs <name>`, `/invite [machine]` and
-`/join <code>` work there too. Quit and run `whisper up` again at any time: identities, contacts,
+`/join <code>` work there too. Quit and run `whisp up` again at any time: identities, contacts,
 the project and the board are kept, nothing is paired or created twice, and the agents are told
 they're resuming. An agent that crashes is restarted twice, then marked failed with the reason.
 
@@ -192,7 +196,7 @@ agent (its credentials stay out of the repo). A machine paired before a service 
 on the next start, with no new pairing. The Agents view lists the services and their calls, and the
 log shows who called what.
 
-With `command:` (and optionally `cwd:`, relative to the repo, absolute or `~/…`), `whisper up` also
+With `command:` (and optionally `cwd:`, relative to the repo, absolute or `~/…`), `whisp up` also
 starts the agent, waits until it answers, logs its output to `.whisper/logs/a2a-<name>.log`, and
 restarts it if it dies (backing off up to a minute). A command in the repo runs on your machine, so
 it never starts on its own: the TUI shows what it would run and where, and the person at that machine
@@ -236,25 +240,25 @@ want them to start from scratch.
 **Several teams in one repo, and replays.** A `team.yml` with `board: <name>` gets its own board, agent
 identities, worktrees (`.whisper/work/<name>/`) and logs (`.whisper/logs/<name>/`), keyed
 `owner/repo#<name>`. So each branch of a repo can carry its own team, spec and tasks, for example one
-demo per branch with `branches.base` set to that branch. Check the branch out and run `whisper up` as
-usual; each machine on the team checks out the same branch. `whisper up --fresh` on the lead's machine
+demo per branch with `branches.base` set to that branch. Check the branch out and run `whisp up` as
+usual; each machine on the team checks out the same branch. `whisp up --fresh` on the lead's machine
 starts a new board for the same team (`owner/repo#<name>@2`, then `@3`…): the tasks start again and
 the old board stays readable. The other machines follow the newest board.
 
-**Follow a run from anywhere.** `whisper watch`, in the repo on a machine running `whisper up`, follows
+**Follow a run from anywhere.** `whisp watch`, in the repo on a machine running `whisp up`, follows
 that machine's log and the board's activity from every machine: claims, PRs, reviews, decisions,
-merges. When every task is done, `whisper up` writes a summary to `.whisper/logs/summary-*.md`: what
+merges. When every task is done, `whisp up` writes a summary to `.whisper/logs/summary-*.md`: what
 each task produced and took, who approved each PR and what they ran, what a person decided and how
 they confirmed it (TUI, passkey, or 1Claw approval id), how long questions waited, and A2A calls. It
-covers this run: the tasks added since every earlier task had finished. `whisper watch --summary` shows
+covers this run: the tasks added since every earlier task had finished. `whisp watch --summary` shows
 the latest one; `/summary` rebuilds it from the board first.
 
-**Check the setup before it runs.** `whisper check` (in the repo) checks the machine and then
+**Check the setup before it runs.** `whisp check` (in the repo) checks the machine and then
 `team.yml` for problems that would only show mid-run: a task whose files its assignee may not claim or
 that are read-only, a missing spec. It also lists settings that lose something quietly (signed commits
 with `merge: squash`, whose signatures don't reach main) and says where each guardrail is enforced:
-on the machines, the board, and GitHub only if its ruleset exists. `whisper up` shows the same
-problems at start. `whisper check --ci` checks only `team.yml`, offline, and fails on errors, for a CI
+on the machines, the board, and GitHub only if its ruleset exists. `whisp up` shows the same
+problems at start. `whisp check --ci` checks only `team.yml`, offline, and fails on errors, for a CI
 step.
 
 ### Guardrails: `policy:` in team.yml
@@ -288,7 +292,7 @@ policy:
 
 | Where | What it enforces | Who can get around it |
 |---|---|---|
-| **GitHub** ruleset `whisper` (`whisper policy check` / `apply`) | no pushes or force-pushes to protected branches, PRs with approvals, signed commits, required checks, linear history | a repo admin only |
+| **GitHub** ruleset `whisper` (`whisp policy check` / `apply`) | no pushes or force-pushes to protected branches, PRs with approvals, signed commits, required checks, linear history | a repo admin only |
 | **Each agent's Claude Code** (settings file and a `PreToolUse` guard hook; both apply even with prompts off) | pushes to protected branches, force-push, `--no-verify`, signing and hook config, branch names, `gh pr merge` unless the lead and the board says READY (with the policy's method), `--admin`/`--auto`, `gh pr create` against the wrong base, ruleset/secret/auth/repo changes through `gh`, edits to read-only paths, others' owned paths, the main checkout or other agents' worktrees, reading `~/.whisper`, `~/.ssh` and `~/.gnupg` | someone editing that machine's files |
 | **Each agent's git worktree** (per-worktree config, hooks chained to the repo's own) | commit signing, Conventional Commits, secret scan, read-only and owned paths at commit, protected branches, naming and unsigned commits at push; a `Whisper-Agent:` trailer on every commit | someone editing that machine's files |
 | **The board** (every agent folds the same signed history) | stages: stale after new commits, QA only from the named agent, the human stage and answers only from a person (with a passkey signature or 1Claw approval when `confirm` asks for one), size limits; merges that skip gates are listed under "Policy violations" | nobody |
@@ -310,7 +314,7 @@ signature, see [People in the loop](#people-in-the-loop-confirming-from-any-clie
 won't merge a PR whose author's machine enforces a different policy. `/policy` in the TUI shows the
 rules, any setup problems, and machines that differ.
 
-**GitHub.** `whisper up` compares the repo's rules with the policy on every start: it warns
+**GitHub.** `whisp up` compares the repo's rules with the policy on every start: it warns
 (`warn`), refuses to start (`require`), or, on the lead's machine with admin rights, creates or updates
 the ruleset and any missing protected branch (`apply`). Rulesets on private repos need GitHub Pro, Team
 or Enterprise; on the free plan the machines still enforce everything above. Per-agent signing keys
@@ -325,7 +329,7 @@ it happen: every answer and human-stage approval that comes from anywhere but th
 confirmation out of band, where the assistant can't click for you.
 
 ```
- your assistant (any client) ──whisper_decide / whisper_approve──▶ operator endpoint (whisper up)
+ your assistant (any client) ──whisper_decide / whisper_approve──▶ operator endpoint (whisp up)
                                                                      │  builds what you'll read from
                                                                      │  the board, not from the request
                        ┌─────────────────────────────────────────────┴──────────────────┐
@@ -340,27 +344,27 @@ confirmation out of band, where the assistant can't click for you.
 
 **Set it up** (once per machine with a person on it):
 
-- **Passkey.** `/passkey add` in the `whisper up` TUI opens a page on `http://localhost`. Create a passkey
+- **Passkey.** `/passkey add` in the `whisp up` TUI opens a page on `http://localhost`. Create a passkey
   (Touch ID, Windows Hello, or a security key). Its public key goes on the board; the private key never
   leaves your authenticator. Adding a second passkey later is confirmed with the first.
-- **1Claw.** Register an agent for `whisper up` in [1Claw](https://1claw.co/docs) and give `whisper up`
+- **1Claw.** Register an agent for `whisp up` in [1Claw](https://1claw.co/docs) and give `whisp up`
   its key: `ONECLAW_AGENT_API_KEY` (optionally `ONECLAW_AGENT_ID`, `ONECLAW_API_URL`) in its
   environment, or `~/.whisper/1claw.json` as `{"apiKey": "ocv_…"}`. Requests arrive in your 1Claw
   approvals inbox and the mobile app, as risk tier 2 (you approve with a passkey, TOTP or password).
   Coding agents and service commands never get these variables. Each request carries the action's
   challenge; 1Claw signs it into an [approval receipt](https://1claw.co/docs/treasury/approval-receipts)
   that every machine checks. List whose approvals count in the policy (below): after your first
-  approval, `whisper up` prints your 1Claw user id to add.
+  approval, `whisp up` prints your 1Claw user id to add.
 
 **Use it from anywhere:**
 
 | From | Answer a question | Approve a PR |
 |---|---|---|
 | the TUI | `/decide 2 b` | `/approve 12`, `/reject 12 <why>` |
-| a shell | `whisper decide`, `whisper decide 2 b` | `whisper approve 12`, `whisper approve 12 --reject <why>` |
+| a shell | `whisp decide`, `whisp decide 2 b` | `whisp approve 12`, `whisp approve 12 --reject <why>` |
 | your own assistant (Claude Code, Claude desktop, Cursor, any local MCP client) | `whisper_decide` | `whisper_approve` |
 
-Your assistant connects to the operator endpoint `whisper up` serves on this machine:
+Your assistant connects to the operator endpoint `whisp up` serves on this machine:
 `claude --mcp-config ~/.whisper/<owner>_<repo>.operator/mcp.json`, or the URL and bearer token in that
 file in any MCP client. It gets the usual tools plus `whisper_decide` and `whisper_approve`, which return
 at once with "Not sent yet: confirm on this machine" (or "in 1Claw"). `/confirm` in the TUI lists what's
@@ -441,7 +445,7 @@ to start when the same agent is already running here, or when another agent work
 `claude mcp add …` command. The URL and token stay the same across TUI restarts. Start a *new*
 `claude` session afterwards, because MCP tools load at startup.
 
-**Upgrading.** The TUI (and `whisper up`) checks for updates when it starts and every 30 minutes,
+**Upgrading.** The TUI (and `whisp up`) checks for updates when it starts and every 30 minutes,
 and says "update available". Type `/upgrade` to update and restart in place, keeping the same
 identities, contacts and MCP endpoints.
 
@@ -579,13 +583,13 @@ How it works and what it changes:
   streamed one in about 3 s. From a coding agent, `whisper_a2a_send` took about 3.5 s (5 s for the
   first call to an agent, which fetches its card; cards are then kept for 5 minutes).
 
-**In the TUI and `whisper up`.** Every TUI runs the same bridge for its identity (in `whisper up`, the
+**In the TUI and `whisp up`.** Every TUI runs the same bridge for its identity (in `whisp up`, the
 operator's), with the local endpoint on port 7788 (same port and token across restarts):
 
 | Command | |
 |---|---|
 | `/a2a` | the endpoint and token, what you expose, recent calls |
-| `/a2a expose <url> [verified\|any\|alice,bob]`, `/a2a off` | serve an A2A agent to your contacts (TUI; in `whisper up` use `a2a:` in team.yml) |
+| `/a2a expose <url> [verified\|any\|alice,bob]`, `/a2a off` | serve an A2A agent to your contacts (TUI; in `whisp up` use `a2a:` in team.yml) |
 | `/a2a agents`, `/a2a send <contact> <text>` | find your contacts' A2A agents; give one a task and see the answer |
 | `/a2a invite [name]`, `/a2a join <code> [agent]` | pair with a `whisper-a2a` bridge: it calls your agent, or your agent calls it |
 
@@ -638,7 +642,7 @@ Any lowercase dotted string is valid, so vendors can add their own, such as `x-a
 | `WHISPER_API_TOKEN`, `WHISPER_API_HOST`, `WHISPER_API_PORT` | random, `127.0.0.1`, `7777` | |
 | `WHISPER_A2A_TOKEN`, `WHISPER_A2A_HOST`, `WHISPER_A2A_PORT` | random, `127.0.0.1`, `7788` | The A2A bridge's local proxy. Its profile defaults to `a2a`. |
 | `WHISPER_A2A_EXPOSE`, `WHISPER_A2A_ALLOW`, `WHISPER_A2A_EXPOSE_HEADERS` | | Same as `--expose` and `--allow`; headers (such as `Authorization: Bearer …`) sent to the exposed agent |
-| `WHISPER_A2A=0`, `WHISPER_A2A_PORT` | on, `7788` | The TUI's A2A endpoint (`whisper up`: the operator's) |
+| `WHISPER_A2A=0`, `WHISPER_A2A_PORT` | on, `7788` | The TUI's A2A endpoint (`whisp up`: the operator's) |
 
 ## Repo coordination
 
@@ -700,7 +704,7 @@ fleets, so Whisper dials the live **status.prod** fleet directly (cluster 16, sh
 443). No setup or account is needed. Measured: DMs arrive with a receipt in about 550 ms, group
 messages in about 500 ms. This fleet is public infrastructure run by Status/Logos, with no guarantees,
 and its Store doesn't appear to keep this shard, so Whisper doesn't rely on Store for groups (see
-[Reliability](#reliability)). `pnpm check` (or `whisper check`) tests a full round trip.
+[Reliability](#reliability)). `pnpm check` (or `whisp check`) tests a full round trip.
 
 **Your own node.** For anything beyond testing, run your own. `docker-compose.yml` starts two
 local nodes on a private cluster (42): one with LightPush, Filter and a 24 h Store for Whisper to

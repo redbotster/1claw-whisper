@@ -7,7 +7,7 @@ import { branchFor, describePolicy, parsePolicy, type TeamPolicy } from "./polic
 
 /**
  * A team file (`.whisper/team.yml`) declares who builds what: the agents, the machine each runs on, the
- * GitHub account it pushes as, the paths it owns, what it may do, and the starting tasks. `whisper up`
+ * GitHub account it pushes as, the paths it owns, what it may do, and the starting tasks. `whisp up`
  * reads it to start the agents on each machine, open the project and create the tasks; each agent's
  * brief is generated from it.
  */
@@ -36,7 +36,7 @@ export interface TeamSpec {
 
 /** An A2A agent (Google's Agent2Agent protocol) served to the team over Whisper under its own name. */
 export interface TeamA2ASpec {
-  /** The machine whose `whisper up` serves it. */
+  /** The machine whose `whisp up` serves it. */
   machine: string;
   /** The A2A agent's base URL, as that machine reaches it. */
   url: string;
@@ -46,7 +46,7 @@ export interface TeamA2ASpec {
   allow: "team" | "verified" | "any" | string[];
   /** An environment variable holding "Name: value" lines sent to the agent, such as its Authorization header. */
   headersEnv?: string;
-  /** A shell command that starts the agent on its machine; whisper up runs and restarts it (after the person there allows it once). */
+  /** A shell command that starts the agent on its machine; whisp up runs and restarts it (after the person there allows it once). */
   command?: string;
   /** Where the command runs: relative to the repo, absolute, or ~/… Default: the repo. */
   cwd?: string;

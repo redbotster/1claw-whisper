@@ -284,7 +284,7 @@ export function isConventional(subject: string): boolean {
 }
 export const CONVENTIONAL_HINT = "type(scope): summary, with type one of feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert";
 
-/** Human-readable lines describing the policy, for briefs and `whisper policy show`. */
+/** Human-readable lines describing the policy, for briefs and `whisp policy show`. */
 export function describePolicy(p: TeamPolicy, o: { agent?: string; isLead?: boolean } = {}): string[] {
   const out: string[] = [];
   const base = p.branches.base ?? "main";

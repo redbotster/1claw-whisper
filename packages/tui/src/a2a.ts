@@ -59,7 +59,7 @@ export async function serveA2A(agent: WhisperAgent, dir: string, o: { port?: num
     token,
     port,
     setExpose: async (e) => {
-      if (o.exposeAllowed === false) throw new Error("not here: in whisper up, A2A agents are served from the a2a: section of team.yml");
+      if (o.exposeAllowed === false) throw new Error("not here: in whisp up, A2A agents are served from the a2a: section of team.yml");
       bridge.setExpose(e);
       // Credentials stay out of the file: only the URL and who may call.
       await writeFile(configFile, JSON.stringify({ expose: e ? { url: e.url, allow: e.allow } : undefined }, null, 2), { mode: 0o600 });

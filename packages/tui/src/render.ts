@@ -159,9 +159,9 @@ export interface FrameState {
   /** What the left pane shows: the ciphertext on the wire (default) or the decrypted messages. */
   leftMode?: "wire" | "plain";
   board?: Board;
-  /** Lines for the agents view (whisper up). */
+  /** Lines for the agents view (whisp up). */
   agentsPanel?: Line[];
-  /** All identities hosted by this process (whisper up); their messages show as ours. */
+  /** All identities hosted by this process (whisp up); their messages show as ours. */
   selfIds?: Set<string>;
   scroll: number;
   notices: Array<{ text: string; style: Style }>;
@@ -258,7 +258,7 @@ export function renderFrame(st: FrameState, cols: number, rows: number, ansi = t
       (e.outcome !== "not-for-us" &&
         e.outcome !== "duplicate" &&
         e.message?.type !== "sys.presence" &&
-        // whisper up: a group message between two local agents shows once, as sent.
+        // whisp up: a group message between two local agents shows once, as sent.
         !(e.direction === "in" && e.kind === "group" && e.message && st.selfIds?.has(e.message.from))),
   );
 

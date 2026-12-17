@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// `npx @1claw/whisper up`: the whisper CLI from @1claw/whisper-tui.
+// `npx @1claw/whisper up`: the whisp CLI (also installed as whisp-link) from @1claw/whisper-tui.
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";

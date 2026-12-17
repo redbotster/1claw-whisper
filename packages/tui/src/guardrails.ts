@@ -175,7 +175,7 @@ export async function setupWorktreeGit(o: { repoDir: string; worktree: string; p
   const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
   for (const h of ["pre-commit", "commit-msg", "pre-push"]) {
     const f = join(o.files.hooks, h);
-    await writeFile(f, `#!/bin/sh\n# written by whisper up: the team's guardrails for ${o.agent}\nexec ${q(process.execPath)} ${q(GUARD_JS)} git-hook ${h} ${q(o.files.state)} "$@"\n`, { mode: 0o755 });
+    await writeFile(f, `#!/bin/sh\n# written by whisp up: the team's guardrails for ${o.agent}\nexec ${q(process.execPath)} ${q(GUARD_JS)} git-hook ${h} ${q(o.files.state)} "$@"\n`, { mode: 0o755 });
   }
   await wt("core.hooksPath", o.files.hooks);
   const sign = o.policy?.commits.sign ?? "off";

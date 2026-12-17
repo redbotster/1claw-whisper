@@ -77,7 +77,7 @@ async function host(text = yml(), extra: Partial<ConstructorParameters<typeof Te
   return { h, dir, logs, coord: (n: string) => new Coordinator(h.agents.get(n)!.agent) };
 }
 
-describe("whisper up while it runs", () => {
+describe("whisp up while it runs", () => {
   it("board: NAME keeps its own identities, logs and board; --fresh opens the next generation", async () => {
     const text = `board: demo-hitl\n${yml()}`;
     const { h, dir } = await host(text);
@@ -137,7 +137,7 @@ describe("whisper up while it runs", () => {
     await until(() => logs.filter((l) => l.startsWith("dev: starting again")).length === 2);
   });
 
-  it("the person answers from their own MCP or the shell (whisper decide); an agent's MCP can't", async () => {
+  it("the person answers from their own MCP or the shell (whisp decide); an agent's MCP can't", async () => {
     const { h, dir, logs, coord } = await host();
     const board = (await h.board())!;
     await coord("dev").ask(board.groupId, { question: "Is a lone U+FE0F a word?", options: ["yes", "no"] });
@@ -161,7 +161,7 @@ describe("whisper up while it runs", () => {
     expect(list.stdout).toContain("b) no");
     // Without a passkey or 1Claw set up, a remote client (an assistant, this shell) can't answer for the person.
     const refusedCli = await promisify(execFile)(process.execPath, [cli, "decide", "1", "b", "--repo", "acme/x"], { env }).catch((e: { stderr: string }) => e);
-    expect((refusedCli as { stderr: string }).stderr).toMatch(/needs the person's confirmation.*passkey add.*do it in the whisper up TUI/s);
+    expect((refusedCli as { stderr: string }).stderr).toMatch(/needs the person's confirmation.*passkey add.*do it in the whisp up TUI/s);
     expect((await h.board())!.decisions[0]!.answer).toBeUndefined();
     // The TUI still answers at once (policy.confirm allows tui by default).
     await h.decide("1", "b");
@@ -186,7 +186,7 @@ describe("whisper up while it runs", () => {
     const board = (await h.board())!;
     await coord("dev").ask(board.groupId, { question: "Is a lone U+FE0F a word?", options: ["yes", "no"] });
     await until(() => logs.some((l) => l.includes("question for you (1)")));
-    // An assistant on the operator endpoint (here: whisper decide) asks; nothing is sent yet.
+    // An assistant on the operator endpoint (here: whisp decide) asks; nothing is sent yet.
     const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
     const env = { ...process.env, WHISPER_HOME: join(dir, "home") };
     const asked = await promisify(execFile)(process.execPath, [cli, "decide", "1", "b", "--repo", "acme/x"], { env });
@@ -221,7 +221,7 @@ describe("whisper up while it runs", () => {
   }, 30_000);
 
   it("with 1Claw, the person approves in 1Claw; the signed receipt is checked; agents never see the 1Claw key", async () => {
-    // A stand-in for 1Claw: real Ed25519 receipts over the challenge whisper up sends.
+    // A stand-in for 1Claw: real Ed25519 receipts over the challenge whisp up sends.
     const { publicKey, privateKey } = generateKeyPairSync("ed25519");
     const x = (publicKey.export({ format: "jwk" }) as { x: string }).x;
     const kid = receiptKeyId(x);
@@ -326,7 +326,7 @@ describe("whisper up while it runs", () => {
   }, 30_000);
 });
 
-describe("whisper check (team.yml)", () => {
+describe("whisp check (team.yml)", () => {
   it("finds what would only fail mid-run, and says what each setting loses", () => {
     const t = parseTeam(`
 spec: SPEC.md

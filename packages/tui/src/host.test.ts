@@ -64,7 +64,7 @@ const until = async (f: () => Promise<boolean> | boolean, ms = 8000) => {
   throw new Error("timed out");
 };
 
-describe("whisper up (TeamHost)", () => {
+describe("whisp up (TeamHost)", () => {
   it("pairs two machines by code, opens the project with tasks, and starts every agent in its own worktree", async () => {
     const bus = new MemoryBus();
     const { root, clone } = repo();
@@ -227,7 +227,7 @@ policy:
   }, 40_000);
 });
 
-describe("A2A agents in whisper up (a2a: in team.yml)", () => {
+describe("A2A agents in whisp up (a2a: in team.yml)", () => {
   it("serves one machine's A2A agent to the team; machines paired before it was added learn it", async () => {
     const { startEchoAgent } = await import("../../a2a/src/echo.fixture.js");
     const { a2aSend, bridgeFor } = await import("@1claw/whisper-a2a");

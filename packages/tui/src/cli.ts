@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * `whisper`: the one command.
- *   whisper up [--repo owner/name] [--machine m] [--join CODE] [--no-start]
- *   whisper init [owner/name]       scaffold .whisper/team.yml
- *   whisper tui | check | agent ... (the older entry points)
+ * `whisp` (fallback name `whisp-link`): the one command.
+ *   whisp up [--repo owner/name] [--machine m] [--join CODE] [--no-start]
+ *   whisp init [owner/name]       scaffold .whisper/team.yml
+ *   whisp tui | check | agent ... (the older entry points)
  */
 import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -39,9 +39,9 @@ function parseArgs(argv: string[]) {
   return { flags, rest };
 }
 
-const USAGE = `whisper: encrypted agent-to-agent coordination
+const USAGE = `whisp: Whisper, encrypted agent-to-agent coordination (also installed as whisp-link)
 
-  whisper up [--repo owner/name] [--machine NAME] [--join CODE]
+  whisp up [--repo owner/name] [--machine NAME] [--join CODE]
       Run this machine's agents for a repo with a .whisper/team.yml, in one TUI.
       On the lead's machine it prints a pairing code; on the others pass --join CODE.
       Options: --no-start (don't start the coding agents), --dir PATH (where to clone),
@@ -49,23 +49,23 @@ const USAGE = `whisper: encrypted agent-to-agent coordination
                replay a demo; the old one stays readable)
       A team.yml with board: NAME gets its own board, agents, worktrees and logs, so several
       teams (e.g. one per branch) can work in one repo.
-  whisper init [owner/name]     write a starter .whisper/team.yml in this repo
-  whisper policy [show|check|apply] [--repo owner/name]
+  whisp init [owner/name]     write a starter .whisper/team.yml in this repo
+  whisp policy [show|check|apply] [--repo owner/name]
       show: the guardrails in team.yml, check: whether GitHub enforces them,
       apply: create or update the repo's "whisper" ruleset (needs admin)
-  whisper check [--ci]          diagnose this machine (Node, Logos, profile) and, in a repo, its team.yml:
+  whisp check [--ci]          diagnose this machine (Node, Logos, profile) and, in a repo, its team.yml:
       problems that would only show mid-run, and where each guardrail is enforced.
       --ci: only team.yml, offline; exits 1 on errors (for a GitHub Actions step)
-  whisper watch [--summary] [--all]
-      follow a running whisper up from another terminal: this machine's log and the board's
+  whisp watch [--summary] [--all]
+      follow a running whisp up from another terminal: this machine's log and the board's
       activity from every machine. --summary: the last finished run's summary
-  whisper decide [N ANSWER...] [--repo owner/name]
+  whisp decide [N ANSWER...] [--repo owner/name]
       the questions agents asked a person; with N and ANSWER, answer one (an option letter or your
-      own words). Needs whisper up running on this machine: it answers as this machine's person,
+      own words). Needs whisp up running on this machine: it answers as this machine's person,
       after you confirm with your passkey (a browser page opens) or in 1Claw.
-  whisper approve <PR> [--reject] [NOTE...] [--repo owner/name]
+  whisp approve <PR> [--reject] [NOTE...] [--repo owner/name]
       pass (or send back) a PR's human stage, confirmed the same way
-  whisper tui                   the TUI for one identity (WHISPER_PROFILE=...)
+  whisp tui                   the TUI for one identity (WHISPER_PROFILE=...)
 `;
 
 const { flags, rest } = parseArgs(process.argv.slice(2));
@@ -147,10 +147,10 @@ async function repoAndTeam(): Promise<{ root: string; slug: string; team: TeamSp
       const list = others.slice(0, 12).map((b) => `\n    ${b}`).join("") + (others.length > 12 ? `\n    … and ${others.length - 12} more` : "");
       die(
         `no team file at .whisper/team.yml on ${branch ? `branch ${branch}` : "this checkout"} of ${slug}, but these branches have one:${list}`,
-        `git switch ${others[0]}  (or another one above), then whisper up again`,
+        `git switch ${others[0]}  (or another one above), then whisp up again`,
       );
     }
-    die(`no team file at .whisper/team.yml in ${slug}`, `whisper init ${slug}  (then edit it, commit and push)`);
+    die(`no team file at .whisper/team.yml in ${slug}`, `whisp init ${slug}  (then edit it, commit and push)`);
   }
   let team: TeamSpec;
   try {
@@ -181,7 +181,7 @@ async function githubGuardrails(slug: string, team: TeamSpec, o: { apply: boolea
     }
   }
   say(`  ${c("33", "!")} GitHub doesn't enforce the policy yet:\n${chk.gaps.map((g) => `      - ${g}`).join("\n")}`);
-  if (!o.apply && !chk.gaps.every((g) => /free plan/.test(g))) say(`      ${c("33", "fix:")} whisper policy apply${chk.admin ? "" : `  (needs a repo admin of ${slug})`}`);
+  if (!o.apply && !chk.gaps.every((g) => /free plan/.test(g))) say(`      ${c("33", "fix:")} whisp policy apply${chk.admin ? "" : `  (needs a repo admin of ${slug})`}`);
   return { ok: false };
 }
 
@@ -197,13 +197,13 @@ async function up() {
     const h = hostname().toLowerCase();
     machine = machines.find((m) => h.includes(m.toLowerCase())) ?? (machines.length === 1 ? machines[0] : undefined);
   }
-  if (!machine) die(`which machine is this? The team runs on: ${machines.join(", ")}`, `whisper up --machine <${machines.join("|")}>  (remembered for next time)`);
+  if (!machine) die(`which machine is this? The team runs on: ${machines.join(", ")}`, `whisp up --machine <${machines.join("|")}>  (remembered for next time)`);
   if (!machines.includes(machine!)) die(`no agents run on "${machine}" (machines: ${machines.join(", ")})`);
   await rememberMachine(home, slug, machine!);
   const local = agentsOn(team, machine!);
 
   // 4. Preflight.
-  say(c("1", `whisper up: ${slug} on ${machine} (${hostname()}) → ${local.join(", ")}`));
+  say(c("1", `whisp up: ${slug} on ${machine} (${hostname()}) → ${local.join(", ")}`));
   let bad = 0;
   const check = (okay: boolean, label: string, fix: string) => {
     say(`  ${okay ? c("32", "✓") : c("31", "✗")} ${label}${okay ? "" : `\n      ${c("33", "fix:")} ${fix}`}`);
@@ -224,14 +224,14 @@ async function up() {
   }
   if (team.policy) {
     const { policyHash, describePolicy } = await import("@1claw/whisper-sdk");
-    say(`  ${c("36", "◆")} guardrails ${policyHash(team.policy)}: ${describePolicy(team.policy).length} rules (whisper policy show)`);
+    say(`  ${c("36", "◆")} guardrails ${policyHash(team.policy)}: ${describePolicy(team.policy).length} rules (whisp policy show)`);
     const p = team.policy;
     if (p.commits.sign === "ssh") check(existsSync("/usr/bin/ssh-keygen") || !!(await have("which", ["ssh-keygen"])), "ssh-keygen for commit signing", "install OpenSSH");
     if (p.commits.sign === "gpg") check(!!(await have("gpg")), "gpg for commit signing", "install GnuPG and set user.signingkey");
     if (ghUser && p.github.enforce !== "off") {
       const isLeadMachine = local.includes(team.lead);
       const r = await githubGuardrails(slug, team, { apply: p.github.enforce === "apply" && isLeadMachine });
-      if (!r.ok && p.github.enforce === "require") check(false, "GitHub enforces the policy (github.enforce: require)", "whisper policy apply (repo admin), or set github.enforce: warn");
+      if (!r.ok && p.github.enforce === "require") check(false, "GitHub enforces the policy (github.enforce: require)", "whisp policy apply (repo admin), or set github.enforce: warn");
     }
   }
   {
@@ -240,7 +240,7 @@ async function up() {
     for (const l of formatChecks(items, !!color)) say(l);
     bad += items.filter((i) => i.level === "error").length;
   }
-  if (bad) die(`${bad} problem${bad > 1 ? "s" : ""} above`, "fix them and run whisper up again (or --no-start to just pair and watch)");
+  if (bad) die(`${bad} problem${bad > 1 ? "s" : ""} above`, "fix them and run whisp up again (or --no-start to just pair and watch)");
   if (flags.check) {
     say(c("32", "ready"));
     return;
@@ -282,7 +282,7 @@ async function up() {
 }
 
 const TEMPLATE = (slug: string, me: string) => `# Who builds ${slug}, on which machine, and how they work together.
-# Commit this file. Then on each machine: whisper up --repo ${slug}
+# Commit this file. Then on each machine: whisp up --repo ${slug}
 project: ${slug}
 spec: SPEC.md              # what to build (agents read it first)
 conventions: |
@@ -291,7 +291,7 @@ lead: lead                 # opens the project, merges PRs, keeps the board curr
 
 agents:
   lead:
-    machine: laptop        # any name; each machine runs whisper up --machine <name> once
+    machine: laptop        # any name; each machine runs whisp up --machine <name> once
     github: ${me}
     role: Architect. Owns the entry point and README; merges in merge-queue order.
     owns: [README.md, package.json]
@@ -323,7 +323,7 @@ tasks:
 finish: npm test
 
 # Guardrails, enforced on GitHub, in each agent's tools and git hooks, and on the board.
-# Uncomment what you want (whisper policy show explains the result).
+# Uncomment what you want (whisp policy show explains the result).
 # policy:
 #   branches: { protected: [main], name: "agent/{agent}/{task}" }
 #   commits: { sign: ssh, signingKey: per-agent, convention: conventional, scanSecrets: true }
@@ -344,7 +344,7 @@ finish: npm test
 async function init() {
   const repo = await repoHere(process.env.INIT_CWD ?? process.cwd());
   const slug = rest[0] ?? repo?.slug;
-  if (!slug) die("which repo?", "whisper init owner/name (or run it inside a clone)");
+  if (!slug) die("which repo?", "whisp init owner/name (or run it inside a clone)");
   const dir = join(repo?.root ?? process.env.INIT_CWD ?? process.cwd(), ".whisper");
   const f = join(dir, "team.yml");
   if (existsSync(f) && !flags.force) die(`${f} exists`, "edit it, or pass --force to overwrite");
@@ -352,7 +352,7 @@ async function init() {
   await mkdir(dir, { recursive: true });
   await writeFile(f, TEMPLATE(slug!, me));
   parseTeam(TEMPLATE(slug!, me), f); // the template must always be valid
-  say(`${c("32", "✓")} wrote ${f}\n  Edit machines, GitHub accounts, roles and tasks; commit and push; then run  whisper up  on each machine.`);
+  say(`${c("32", "✓")} wrote ${f}\n  Edit machines, GitHub accounts, roles and tasks; commit and push; then run  whisp up  on each machine.`);
 }
 
 async function policy() {
@@ -364,7 +364,7 @@ async function policy() {
   if (sub === "show") {
     say(c("1", `guardrails for ${slug} (policy ${policyHash(p)})`));
     for (const l of describePolicy(p)) say(`  - ${l.replace(/`/g, "")}`);
-    say(`  - GitHub: ${p.github.enforce === "off" ? "not checked" : p.github.enforce === "apply" ? "the lead's machine creates the ruleset if it's missing" : p.github.enforce === "require" ? "whisper up refuses to start if the ruleset is missing" : "whisper up warns if the ruleset is missing"}`);
+    say(`  - GitHub: ${p.github.enforce === "off" ? "not checked" : p.github.enforce === "apply" ? "the lead's machine creates the ruleset if it's missing" : p.github.enforce === "require" ? "whisp up refuses to start if the ruleset is missing" : "whisp up warns if the ruleset is missing"}`);
     say(`  - On each machine: agents run with a guard hook and deny rules, their worktrees have the hooks${p.commits.sign !== "off" ? " and signing" : ""}; .whisper/ is read-only to them.`);
     return;
   }
@@ -375,10 +375,10 @@ async function policy() {
     if (sub === "apply" && !r.ok) process.exit(1);
     return;
   }
-  die(`unknown: whisper policy ${sub}`, "whisper policy show | check | apply");
+  die(`unknown: whisp policy ${sub}`, "whisp policy show | check | apply");
 }
 
-/** whisper check: this machine (doctor), then the team file of the repo here, if any. */
+/** whisp check: this machine (doctor), then the team file of the repo here, if any. */
 async function checkCmd() {
   const repo = await repoHere(process.env.INIT_CWD ?? process.cwd());
   const teamFile = repo && join(repo.root, ".whisper", "team.yml");
@@ -409,11 +409,11 @@ async function checkCmd() {
   process.exit(doctor || errors ? 1 : 0);
 }
 
-/** whisper watch: follows .whisper/logs/timeline.jsonl that whisper up writes. */
+/** whisp watch: follows .whisper/logs/timeline.jsonl that whisp up writes. */
 async function watch() {
   const repo = await repoHere(process.env.INIT_CWD ?? process.cwd());
   const dir = typeof flags.dir === "string" ? flags.dir : repo?.root ?? (typeof flags.repo === "string" ? join(homedir(), basename(flags.repo)) : undefined);
-  if (!dir) die("not in a repo", "run it inside the repo whisper up runs for (or --repo owner/name)");
+  if (!dir) die("not in a repo", "run it inside the repo whisp up runs for (or --repo owner/name)");
   const board = await boardIn(dir!);
   const logs = board ? join(dir!, ".whisper", "logs", board) : join(dir!, ".whisper", "logs");
   const { readdir, stat, open } = await import("node:fs/promises");
@@ -424,7 +424,7 @@ async function watch() {
     return;
   }
   const file = join(logs, "timeline.jsonl");
-  if (!existsSync(file)) die(`nothing to watch: ${file} doesn't exist`, "start whisper up for this repo first (on this machine)");
+  if (!existsSync(file)) die(`nothing to watch: ${file} doesn't exist`, "start whisp up for this repo first (on this machine)");
   const time = (t: number) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
   const tone: Record<string, string> = { good: "32", warn: "33", bad: "31", info: "0" };
   const show = (line: string) => {
@@ -436,7 +436,7 @@ async function watch() {
     }
     const t = c("2", time(e.at));
     if (e.kind === "board") process.stdout.write(`${t} ${c("36", "▸")} ${c("1", e.by ?? "?")}: ${e.text}\n`);
-    else if (e.kind === "summary") process.stdout.write(`${t} ${c("32", "■ run finished:")} whisper watch --summary  (${e.file})\n`);
+    else if (e.kind === "summary") process.stdout.write(`${t} ${c("32", "■ run finished:")} whisp watch --summary  (${e.file})\n`);
     else if (e.kind === "start") process.stdout.write(`${t} ${c("35", "●")} ${e.text}\n`);
     else process.stdout.write(`${t} ${c("2", e.machine ?? "")} ${c(tone[e.level ?? "info"] ?? "0", e.text ?? "")}\n`);
   };
@@ -463,21 +463,21 @@ async function watch() {
   }
 }
 
-/** Calls a tool on this machine's operator endpoint (the running whisper up). */
+/** Calls a tool on this machine's operator endpoint (the running whisp up). */
 async function operatorTool(name: string, args: (slug: string) => Record<string, unknown>): Promise<string> {
   const repo = await repoHere(process.env.INIT_CWD ?? process.cwd());
   const slug = typeof flags.repo === "string" ? flags.repo : repo?.slug;
-  if (!slug) die("which repo?", "run it inside the repo whisper up runs for, or pass --repo owner/name");
+  if (!slug) die("which repo?", "run it inside the repo whisp up runs for, or pass --repo owner/name");
   const home = process.env.WHISPER_HOME ?? join(homedir(), ".whisper");
   const key = boardKey(slug!, repo?.root ? await boardIn(repo.root) : undefined);
   const endpointFile = join(home, `${key.replace(/[^A-Za-z0-9._-]/g, "_")}.operator`, "mcp-endpoint.json");
   const ep = await readFile(endpointFile, "utf8").then((t) => JSON.parse(t) as { port: number; token: string }).catch(() => undefined);
-  if (!ep) die(`whisper up hasn't run for ${slug} on this machine`, "start it: whisper up");
+  if (!ep) die(`whisp up hasn't run for ${slug} on this machine`, "start it: whisp up");
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
   const client = new Client({ name: "whisper-decide", version: "0" });
   const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${ep!.port}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${ep!.token}` } } });
-  await client.connect(transport).catch(() => die(`whisper up for ${slug} isn't running on this machine`, "start it: whisper up"));
+  await client.connect(transport).catch(() => die(`whisp up for ${slug} isn't running on this machine`, "start it: whisp up"));
   const r = (await client.callTool({ name, arguments: args(slug!) })) as { content: Array<{ text: string }>; isError?: boolean };
   await client.close();
   const text = r.content[0]?.text ?? "";
@@ -485,19 +485,19 @@ async function operatorTool(name: string, args: (slug: string) => Record<string,
   return text;
 }
 
-/** Answers (or lists) the agents' questions through the running whisper up, as this machine's operator. */
+/** Answers (or lists) the agents' questions through the running whisp up, as this machine's operator. */
 async function decideCmd() {
   const [decision, ...words] = rest;
   const text = await operatorTool("whisper_decide", (project) => ({ project, ...(decision ? { decision, answer: words.join(" ") } : {}) }));
   process.stdout.write(`${text}\n`);
-  if (!decision && /open/.test(text)) say(c("2", "answer: whisper decide <N> <letter or your words>"));
+  if (!decision && /open/.test(text)) say(c("2", "answer: whisp decide <N> <letter or your words>"));
 }
 
 async function approveCmd() {
   const [n, ...words] = rest;
   const number = Number(String(n ?? "").replace(/^#/, ""));
-  if (!Number.isInteger(number) || number <= 0) die("usage: whisper approve <PR number> [--reject] [note]");
-  if (flags.reject && !words.length) die("say why, so the author can fix it: whisper approve <PR> --reject <why>");
+  if (!Number.isInteger(number) || number <= 0) die("usage: whisp approve <PR number> [--reject] [note]");
+  if (flags.reject && !words.length) die("say why, so the author can fix it: whisp approve <PR> --reject <why>");
   const text = await operatorTool("whisper_approve", (project) => ({ project, number, ok: !flags.reject, ...(words.length ? { note: words.join(" ") } : {}) }));
   process.stdout.write(`${text}\n`);
 }

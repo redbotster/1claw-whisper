@@ -5,9 +5,9 @@ import { challengeOf, oneClawActionOf, readReceipt, statementOf, verifyOneClawRe
 import type { ConfirmView } from "./confirm.js";
 
 /**
- * Human-in-the-loop approvals through 1Claw (https://1claw.co/docs/treasury/approvals). whisper up acts
+ * Human-in-the-loop approvals through 1Claw (https://1claw.co/docs/treasury/approvals). whisp up acts
  * as a 1Claw agent the person registered: it asks for an approval, the person decides in the 1Claw
- * dashboard or mobile app (stepped up with a passkey, TOTP or password at tier 2), and whisper up waits
+ * dashboard or mobile app (stepped up with a passkey, TOTP or password at tier 2), and whisp up waits
  * for the decision (GET /v1/approvals/:id/status?wait=30). The request carries the action's challenge;
  * 1Claw signs it into a receipt that every machine on the team checks (see verifyOneClawReceipt).
  *

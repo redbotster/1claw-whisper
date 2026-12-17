@@ -35,7 +35,7 @@ const HELP = [
 ];
 
 const HOST_HELP = [
-  "whisper up: this TUI runs this machine's agents. Tab cycles messages → board → agents.",
+  "whisp up: this TUI runs this machine's agents. Tab cycles messages → board → agents.",
   "/agents                    the team: who's online, what each is doing     /view <name>  show an agent's output",
   "/agent start|stop|restart <name>   control a local agent                  /logs <name>  its log file",
   "/invite [machine]          a new pairing code for another machine         /join <code>  pair with the lead's machine",
@@ -46,7 +46,7 @@ const HOST_HELP = [
   "/confirm [cancel <n>]      what waits for your passkey or 1Claw confirmation; cancel one (nothing is sent)",
   "/reopen <task> [--deps]    open a finished task again (its team.yml id or task id), --deps: and what depends on it",
   "/reload                    git pull and apply team.yml now: new tasks, guardrails, A2A services (no restart)",
-  "/summary                   the current run's summary (rebuilt from the board once every task is done; also: whisper watch --summary)",
+  "/summary                   the current run's summary (rebuilt from the board once every task is done; also: whisp watch --summary)",
   "/a2a allow <name>          run an A2A service's command from team.yml on this machine (asked once per command)",
   "/a2a invite [name]         a code an outside whisper-a2a bridge joins to call a2a: services (or name)",
   "/a2a join <code> [agent]   let a local agent (default: this machine's first) call an outside A2A agent",
@@ -69,9 +69,9 @@ export interface TuiOptions {
     /** The Whisper checkout, for the `pnpm agent` hint. */
     whisperDir?: string;
   };
-  /** whisper up: this process hosts several agents of a team; `agent` is the primary one. */
+  /** whisp up: this process hosts several agents of a team; `agent` is the primary one. */
   host?: TeamHost;
-  /** The local A2A endpoint (Google's Agent2Agent protocol): this identity's (or, in whisper up, the operator's). */
+  /** The local A2A endpoint (Google's Agent2Agent protocol): this identity's (or, in whisp up, the operator's). */
   a2a?: A2AEndpoint;
   /** Where Up/Down command history is kept across restarts (only /commands). */
   historyFile?: string;
@@ -132,7 +132,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
   };
   if (host) for (const a of hosted) names.set(a.id, a.identity.name);
 
-  // ---------------------------------------------------------------- agents view (whisper up)
+  // ---------------------------------------------------------------- agents view (whisp up)
   const STATE_STYLE: Record<string, Style> = { running: "green", done: "cyan", waiting: "yellow", starting: "yellow", failed: "red", stopped: "gray" };
   const ago = (ms?: number) => {
     if (!ms) return "";
@@ -210,7 +210,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
     const invites = [...host.invites.entries()];
     if (invites.length) {
       lines.push([["", ""]], [["PAIRING", "bold"]]);
-      for (const [m, code] of invites) lines.push([[` ${m}: `, "gray"], [`whisper up --repo ${host.o.slug} --machine ${m} --join ${code}`, "cyan"]]);
+      for (const [m, code] of invites) lines.push([[` ${m}: `, "gray"], [`whisp up --repo ${host.o.slug} --machine ${m} --join ${code}`, "cyan"]]);
     }
     // Keep the bottom (newest output) in view.
     const room = Math.max(5, (stdout.rows || 30) - 6);
@@ -268,7 +268,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
 
   // ---------------------------------------------------------------- agent events
   const onWire = (ev: WireEvent) => {
-      // One numbering for replayed history and live traffic (and, in whisper up, every hosted identity).
+      // One numbering for replayed history and live traffic (and, in whisp up, every hosted identity).
       ev = { ...ev, seq: ++displaySeq };
       if (ev.messageId && !seqByMsg.has(ev.messageId)) seqByMsg.set(ev.messageId, ev.seq);
       st.rows.push(ev);
@@ -411,7 +411,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
   // ---------------------------------------------------------------- A2A
   const a2aLocal: Array<{ text: string; at: number }> = [];
   if (o.a2a && !host) {
-    // In whisper up the host logs calls; here, say when a contact uses the agent we expose.
+    // In whisp up the host logs calls; here, say when a contact uses the agent we expose.
     o.a2a.bridge.onCall((c) => {
       const who = names.get(c.peer) ?? `${c.peer.slice(0, 12)}…`;
       const text = `A2A ${c.direction === "in" ? `${who} → your agent` : `you → ${who}`}: ${c.method} ${c.path} ${c.status || "no answer"}${c.error ? ` (${c.error.slice(0, 100)})` : ""}`;
@@ -456,7 +456,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
       );
     }
     if (sub === "allow") {
-      if (!host) throw new Error("/a2a allow is for whisper up (team.yml a2a: services with a command)");
+      if (!host) throw new Error("/a2a allow is for whisp up (team.yml a2a: services with a command)");
       if (!args[1]) throw new Error("usage: /a2a allow <name>");
       const cmd = host.services.get(args[1])?.spec.command;
       notice(`allowed: ${args[1]} runs \`${cmd ?? "?"}\` on this machine from now on (asked again if team.yml changes it)`, "green");
@@ -596,12 +596,12 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
         st.leftMode = st.leftMode === "plain" ? "wire" : "plain";
         return notice(st.leftMode === "plain" ? "left pane: decrypted messages (Ctrl-E or /left to switch back)" : "left pane: ciphertext on the wire", "gray");
       case "/agents":
-        if (!host) throw new Error("/agents is for whisper up");
+        if (!host) throw new Error("/agents is for whisp up");
         st.view = "agents";
         return refreshAgents();
       case "/view":
       case "/logs": {
-        if (!host) throw new Error(`${cmd} is for whisper up`);
+        if (!host) throw new Error(`${cmd} is for whisp up`);
         const h = host.agents.get(args[0] ?? "");
         if (!h) throw new Error(`no local agent "${args[0] ?? ""}" (here: ${host.local.join(", ")})`);
         viewing = h.name;
@@ -610,7 +610,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
         return refreshAgents();
       }
       case "/agent": {
-        if (!host) throw new Error("/agent is for whisper up");
+        if (!host) throw new Error("/agent is for whisp up");
         const [action, name] = args;
         if (!name || !["start", "stop", "restart"].includes(action ?? "")) throw new Error("usage: /agent start|stop|restart <name>");
         if (action === "start") await host.startAgent(name, true);
@@ -622,7 +622,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
         return refreshAgents();
       }
       case "/invite": {
-        if (!host) throw new Error("/invite is for whisper up (or use whisper_invite over MCP)");
+        if (!host) throw new Error("/invite is for whisp up (or use whisper_invite over MCP)");
         const machines = [...new Set(Object.values(host.team.agents).map((a) => a.machine))].filter((m) => m !== host.o.machine);
         const m = args[0] ?? machines[0];
         if (!m) throw new Error("every agent in the team runs on this machine");
@@ -631,7 +631,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
       }
       case "/approve":
       case "/reject": {
-        if (!host) throw new Error(`${cmd} is for whisper up`);
+        if (!host) throw new Error(`${cmd} is for whisp up`);
         const n = Number(String(args[0] ?? "").replace(/^#/, ""));
         if (!Number.isInteger(n) || n <= 0) throw new Error(`usage: ${cmd} <pr number> ${cmd === "/reject" ? "<why>" : "[note]"}`);
         const note = args.slice(1).join(" ") || undefined;
@@ -646,7 +646,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
         return refreshAgents();
       }
       case "/decide": {
-        if (!host) throw new Error("/decide is for whisper up");
+        if (!host) throw new Error("/decide is for whisp up");
         const all = await host.decisions();
         if (!args.length) {
           if (!all.length) return notice("No questions from the agents yet. They ask with whisper_ask_human when the spec doesn't decide something.", "gray");
@@ -677,7 +677,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
         return refreshAgents();
       }
       case "/passkey": {
-        if (!host) throw new Error("/passkey is for whisper up");
+        if (!host) throw new Error("/passkey is for whisp up");
         if (args[0] === "add") {
           const r = await host.addPasskey();
           notice(`create your passkey in the browser: ${r.url}`, "cyan");
@@ -688,7 +688,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
         return notice(`passkeys on the board (every machine checks against these): ${k.board.map((x) => `${x.credentialId.slice(0, 12)}${x.label ? ` (${x.label})` : ""}`).join(", ") || "none yet"}; on this machine: ${k.local.length}`, "gray");
       }
       case "/confirm": {
-        if (!host) throw new Error("/confirm is for whisper up");
+        if (!host) throw new Error("/confirm is for whisp up");
         const all = [...host.confirmations.values()];
         if (args[0] === "cancel") {
           const c = all[Number(args[1] ?? "1") - 1];
@@ -700,7 +700,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
         return notice(all.map((c, i) => `${i + 1}. ${c.title}: ${c.via === "passkey" ? c.url : `in 1Claw${c.approvalId ? ` (${c.approvalId})` : ""}`}${c.from === "remote" ? " (asked from your assistant or a script)" : ""}`).join("   "), "cyan");
       }
       case "/reopen": {
-        if (!host) throw new Error("/reopen is for whisper up");
+        if (!host) throw new Error("/reopen is for whisp up");
         const deps = args.includes("--deps");
         const ref = args.filter((a) => a !== "--deps").join(" ");
         if (!ref) throw new Error("usage: /reopen <task: team.yml id, task id or title> [--deps]");
@@ -709,14 +709,14 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
         return refreshAgents();
       }
       case "/reload": {
-        if (!host) throw new Error("/reload is for whisper up");
+        if (!host) throw new Error("/reload is for whisp up");
         notice("pulling and reading team.yml…", "gray");
         const changes = await host.reloadFromDisk();
         notice(`team.yml applied: ${changes.join("; ")}`, "green");
         return refreshAgents();
       }
       case "/summary": {
-        if (!host) throw new Error("/summary is for whisper up");
+        if (!host) throw new Error("/summary is for whisp up");
         const { readdir, readFile: rf } = await import("node:fs/promises");
         const dir = join(host.o.repoDir, ".whisper", "logs");
         // A finished run is summed up fresh from the board (so it shows what this version records).
@@ -728,7 +728,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
         return pressEnter(`\n${await rf(join(dir, last), "utf8")}\n(${join(dir, last)})`);
       }
       case "/policy": {
-        if (!host) throw new Error("/policy is for whisper up");
+        if (!host) throw new Error("/policy is for whisp up");
         const { describePolicy } = await import("@1claw/whisper-sdk");
         const p = host.team.policy;
         const drift = await host.policyDrift();
@@ -742,12 +742,12 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
           ...(host.issues.length ? ["", "\x1b[33mProblems:\x1b[0m", ...host.issues.map((i) => `  ! ${i}`)] : []),
           ...(drift.length ? ["", "\x1b[33mOther machines enforce a different policy:\x1b[0m", ...drift.map((d) => `  ! ${d.name}: ${d.policy} (here ${host.policyHash}); their PRs won't merge until they git pull and restart`)] : []),
           "",
-          "GitHub side: whisper policy check  /  whisper policy apply",
+          "GitHub side: whisp policy check  /  whisp policy apply",
         ].join("\n"));
         return;
       }
       case "/join": {
-        if (!host) throw new Error("/join is for whisper up");
+        if (!host) throw new Error("/join is for whisp up");
         if (!args[0]) throw new Error("usage: /join <code>");
         void host.join(args[0]).catch((e) => notice(`pairing failed: ${(e as Error).message}`, "red"));
         return notice("pairing… (waits for the lead's machine to answer)", "gray");
@@ -915,10 +915,10 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
     if (g) setTarget({ kind: "group", id: g.id });
     st.view = "agents";
     void refreshAgents();
-    notice(`whisper up: ${host.local.join(", ")} on ${host.o.machine}. Tab cycles messages, board and agents; /help for commands.`, "gray");
+    notice(`whisp up: ${host.local.join(", ")} on ${host.o.machine}. Tab cycles messages, board and agents; /help for commands.`, "gray");
     // Pairing codes made before the screen was up.
     for (const [m, code] of host.invites) {
-      const command = `whisper up --repo ${host.o.slug} --machine ${m} --join ${code}`;
+      const command = `whisp up --repo ${host.o.slug} --machine ${m} --join ${code}`;
       const copied = await copy(command);
       notice(`Pair ${m}: run there  ${command}${copied ? "  (copied)" : ""}`, "cyan");
     }

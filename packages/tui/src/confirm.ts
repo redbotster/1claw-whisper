@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { randomBytes } from "node:crypto";
 import { challengeOf, readPasskeyKey, readProof, statementOf, type HumanAction, type PasskeyKey, type PasskeyProof } from "@1claw/whisper-sdk";
 
-/** What the person reads before confirming. Built by whisper up from the board, never by the client that asked. */
+/** What the person reads before confirming. Built by whisp up from the board, never by the client that asked. */
 export interface ConfirmView {
   title: string;
   /** Plain-language lines, e.g. "Answer: drop tokens with no letter or digit". */
@@ -54,7 +54,7 @@ export class ConfirmServer {
   }
 
   async stop() {
-    for (const p of this.pending.values()) p.reject(new Error("whisper up stopped"));
+    for (const p of this.pending.values()) p.reject(new Error("whisp up stopped"));
     this.pending.clear();
     await Promise.all(this.servers.map((s) => new Promise((r) => s.close(() => r(undefined)))));
     this.servers = [];
