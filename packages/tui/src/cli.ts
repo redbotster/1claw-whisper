@@ -32,7 +32,7 @@ function parseArgs(argv: string[]) {
     if (a.startsWith("--")) {
       const [k, v] = a.slice(2).split("=", 2) as [string, string | undefined];
       if (v !== undefined) flags[k] = v;
-      else if (argv[i + 1] && !argv[i + 1]!.startsWith("--") && !["no-start", "help", "check", "no-worktrees", "ci", "summary", "all", "reject", "fresh"].includes(k)) flags[k] = argv[++i]!;
+      else if (argv[i + 1] && !argv[i + 1]!.startsWith("--") && !["no-start", "help", "check", "no-worktrees", "ci", "summary", "all", "reject", "fresh", "force"].includes(k)) flags[k] = argv[++i]!;
       else flags[k] = true;
     } else rest.push(a);
   }
@@ -46,7 +46,9 @@ const USAGE = `whisp: Whisper, encrypted agent-to-agent coordination (also insta
       On the lead's machine it prints a pairing code; on the others pass --join CODE.
       Options: --no-start (don't start the coding agents), --dir PATH (where to clone),
                --check (preflight only), --fresh (lead's machine: start a new board, e.g. to
-               replay a demo; the old one stays readable)
+               replay a demo; the old one stays readable), --force (start even if another
+               computer is running this machine's agents)
+      One computer per machine: whisp up checks that no other computer is running the same one.
       A team.yml with board: NAME gets its own board, agents, worktrees and logs, so several
       teams (e.g. one per branch) can work in one repo.
   whisp init [owner/name]     write a starter .whisper/team.yml in this repo
@@ -194,8 +196,11 @@ async function up() {
   const machines = machinesOf(team);
   let machine = typeof flags.machine === "string" ? flags.machine : await rememberedMachine(home, slug);
   if (!machine) {
-    const h = hostname().toLowerCase();
-    machine = machines.find((m) => h.includes(m.toLowerCase())) ?? (machines.length === 1 ? machines[0] : undefined);
+    const { guessMachine } = await import("./slot.js");
+    const g = guessMachine(hostname(), machines);
+    machine = g.machine;
+    if (!machine && g.candidates.length > 1)
+      die(`which machine is this? The hostname ${hostname()} could be ${g.candidates.join(" or ")}`, `whisp up --machine <${g.candidates.join("|")}>  (remembered for next time)`);
   }
   if (!machine) die(`which machine is this? The team runs on: ${machines.join(", ")}`, `whisp up --machine <${machines.join("|")}>  (remembered for next time)`);
   if (!machines.includes(machine!)) die(`no agents run on "${machine}" (machines: ${machines.join(", ")})`);
@@ -252,12 +257,12 @@ async function up() {
   const { upgradePath } = await import("./upgrade.js");
   const { serveA2A } = await import("./a2a.js");
   say("connecting to Logos (status.prod fleet)…");
-  const host = new TeamHost({ repoDir: root, slug, team, machine: machine!, joinCode: typeof flags.join === "string" ? flags.join : undefined, autoStart: !noStart, fresh: flags.fresh === true });
+  const host = new TeamHost({ repoDir: root, slug, team, machine: machine!, joinCode: typeof flags.join === "string" ? flags.join : undefined, autoStart: !noStart, fresh: flags.fresh === true, force: flags.force === true });
   const early: string[] = [];
   const onEarly = (t: string) => early.push(t);
   host.on("log", onEarly);
   const starting = host.start();
-  await starting.catch((e) => die(`could not start: ${(e as Error).message}`));
+  await starting.catch((e) => die(`could not start: ${(e as Error).message}`, (e as { fix?: string }).fix));
   host.off("log", onEarly);
   const whisperDir = resolve(here, "../../..");
   const supervised = process.env.WHISPER_TUI_SUPERVISED === "1";

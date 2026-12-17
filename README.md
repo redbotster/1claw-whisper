@@ -245,6 +245,18 @@ usual; each machine on the team checks out the same branch. `whisp up --fresh` o
 starts a new board for the same team (`owner/repo#<name>@2`, then `@3`…): the tasks start again and
 the old board stays readable. The other machines follow the newest board.
 
+**One computer per machine.** A machine in `team.yml` (`laptop`, `desktop`) is a slot that one
+computer fills. The first `whisp up` on a computer picks the slot from `--machine`, or else from the
+hostname (an exact match first, then the longest slot name inside it; it asks if that's still
+unclear), and remembers it. Two computers in one slot would each make their own keys for its agents,
+and on the lead's slot each would open its own board, so `whisp up` checks first: every running one
+says which slot it fills, on a topic and key derived from the board's name, and a starting one listens
+for about five seconds before it pairs. If another computer (or another `whisp up` on this one) is
+running the slot, or was within the last couple of minutes without stopping cleanly, it stops and says
+which computer by hostname. To use a second computer, give it its own machine in `team.yml`. `--force`
+starts anyway, and the computer already running is told. Anyone who can read the repo can work out
+that topic, so this guards against mistakes, not attacks.
+
 **Follow a run from anywhere.** `whisp watch`, in the repo on a machine running `whisp up`, follows
 that machine's log and the board's activity from every machine: claims, PRs, reviews, decisions,
 merges. When every task is done, `whisp up` writes a summary to `.whisper/logs/summary-*.md`: what

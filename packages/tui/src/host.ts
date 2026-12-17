@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { createWriteStream, type WriteStream } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { isAbsolute, join, relative } from "node:path";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
@@ -20,6 +20,7 @@ import { serveStableMcp, type StableEndpoint } from "./endpoint.js";
 import { runSummary, summaryKey } from "./summary.js";
 import { ConfirmServer, type ConfirmView } from "./confirm.js";
 import { OneClaw, ONECLAW_ENV, oneClawConfig } from "./oneclaw.js";
+import { clashMessage, computerId, SlotGuard } from "./slot.js";
 
 const run = promisify(execFile);
 
@@ -95,6 +96,10 @@ export interface HostOptions {
   slug: string;
   /** Lead's machine: open a new board (the next generation) instead of resuming the current one. */
   fresh?: boolean;
+  /** Start even if another computer seems to be running this machine's agents on the board. */
+  force?: boolean;
+  /** How long to listen for another computer in this slot before pairing. Default 5 s on Logos, 300 ms otherwise. */
+  slotCheckMs?: number;
   team: TeamSpec;
   machine: string;
   env?: Record<string, string | undefined>;
@@ -153,6 +158,8 @@ export class TeamHost extends Emitter<HostEvents> {
   readonly agents = new Map<string, HostedAgent>();
   readonly local: string[];
   private hub?: TransportHub;
+  private slotGuard?: SlotGuard;
+  private slotView?: Transport;
   private stopping = false;
   private ensuring?: Promise<void>;
   readonly invites = new Map<string, string>();
@@ -443,7 +450,8 @@ export class TeamHost extends Emitter<HostEvents> {
         continue;
       }
       if (this.o.team.a2a?.[card.name]?.machine !== machine) continue;
-      for (const id of this.identities) if (!(await id.getContact(card.id))) await this.trust(id, card);
+      // Also when it's already a contact but unverified (it wrote to us before these cards arrived).
+      for (const id of this.identities) if ((await id.getContact(card.id))?.trust !== "verified") await this.trust(id, card);
     }
   }
 
@@ -453,6 +461,10 @@ export class TeamHost extends Emitter<HostEvents> {
     this.hub = new TransportHub(inner);
     const home = env.WHISPER_HOME ?? join(homedir(), ".whisper");
     this.home = home;
+    // One computer per machine slot: start asking who else runs it now, decide before pairing.
+    const slotAsked = Date.now();
+    const slotCheck = this.beginSlotCheck(home).catch((e: Error) => this.log(`couldn't check whether another computer runs ${this.o.machine}: ${e.message}`, "warn"));
+    const slotWait = this.o.slotCheckMs ?? (inner.name === "logos" ? 5000 : 300);
     const logDir = this.logDir;
     await mkdir(logDir, { recursive: true }).catch(() => undefined);
     this.timelineFile = join(logDir, "timeline.jsonl");
@@ -522,6 +534,10 @@ export class TeamHost extends Emitter<HostEvents> {
     }
     this.log(`${this.local.join(", ")} ready on ${this.o.machine} (one shared ${inner.name} connection)`, "good");
 
+    await slotCheck;
+    await new Promise((r) => setTimeout(r, Math.max(0, slotAsked + slotWait - Date.now())));
+    this.decideSlot();
+    await this.slotGuard?.run(Object.fromEntries([...this.agents.values()].map((h) => [h.name, h.agent.id])));
     await this.pair();
     await this.ensureProject();
     await this.afterBoard().catch(() => undefined); // see the board as it stands once its tasks are there
@@ -1437,6 +1453,8 @@ export class TeamHost extends Emitter<HostEvents> {
 
   async stop() {
     this.stopping = true;
+    await this.slotGuard?.stop().catch(() => {});
+    await this.slotView?.stop().catch(() => {});
     for (const h of this.agents.values()) if (h.proc) await this.stopAgent(h.name).catch(() => {});
     for (const h of this.agents.values()) {
       await h.mcp.close().catch(() => {});
@@ -1452,6 +1470,36 @@ export class TeamHost extends Emitter<HostEvents> {
       s.bridge.stop();
       await s.agent.stop().catch(() => {});
     }
+  }
+
+  private async beginSlotCheck(home: string) {
+    const view = this.hub!.view();
+    this.slotView = view;
+    await view.start();
+    this.slotGuard = new SlotGuard(view, {
+      boardKey: this.key,
+      slot: this.o.machine,
+      computer: await computerId(home),
+      host: hostname(),
+      onClash: (c) =>
+        this.log(
+          `${c.sameComputer ? "another whisp up on this computer" : `another computer (${c.host})`} just started the "${c.slot}" machine on this board too. Both will do the same work: /quit one of them.`,
+          "warn",
+        ),
+    });
+    await this.slotGuard.begin();
+  }
+
+  /** Refuses to go on when another computer is running this slot, unless --force. */
+  private decideSlot() {
+    const c = this.slotGuard?.clash();
+    if (!c) return;
+    const { message, fix } = clashMessage(c, machinesOf(this.o.team));
+    if (this.o.force) {
+      this.log(`${message} Starting anyway (--force).`, "warn");
+      return;
+    }
+    throw Object.assign(new Error(message), { fix });
   }
 
   /** A one-time code an outside A2A bridge (whisper-a2a --join) uses to pair with one of this machine's identities. */
