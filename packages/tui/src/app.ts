@@ -144,7 +144,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
     if (!host) return;
     const roster = await host.roster();
     st.header.target = roster.map((r) => `${r.name}${r.status && r.status !== "offline" && (r.local || Date.now() - (r.at ?? 0) < 180_000) ? "●" : "○"}`).join(" ") + (target ? `  to: ${target.kind === "dm" ? st.names(target.id) : `#${st.names(`group:${target.id}`)}`}` : "");
-    const lines: Line[] = [[["TEAM ", "bold"], [host.o.slug, "cyan"], [`  lead ${host.team.lead} · this machine: ${host.o.machine}`, "gray"]], [["", ""]]];
+    const lines: Line[] = [[["TEAM ", "bold"], [host.key, "cyan"], [`  lead ${host.team.lead} · this machine: ${host.o.machine}`, "gray"]], [["", ""]]];
     for (const r of roster) {
       const fresh = r.at && Date.now() - r.at < 180_000;
       const st2 = r.local ? (r.state ?? "") : !r.status ? "not seen" : r.status === "offline" ? "offline" : fresh ? r.status : `quiet ${ago(r.at)}`;
@@ -323,7 +323,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
     agent.on("group", (g, change) => {
       void refreshNames().then(() => {
         notice(`group ${change}: ${g.name} (${g.members.length} members, key epoch ${g.epoch})`, "magenta");
-        if (change === "joined" && (!target || (host && g.name === host.o.slug))) setTarget({ kind: "group", id: g.id });
+        if (change === "joined" && (!target || (host && host.isProjectGroup(g)))) setTarget({ kind: "group", id: g.id });
       });
     }),
   ];
@@ -911,7 +911,7 @@ export async function runTui(agent: WhisperAgent, o: TuiOptions = {}): Promise<T
 
   enterAlt();
   if (host) {
-    const g = (await agent.groups()).find((x) => x.name === host.o.slug);
+    const g = await host.projectGroup(agent);
     if (g) setTarget({ kind: "group", id: g.id });
     st.view = "agents";
     void refreshAgents();

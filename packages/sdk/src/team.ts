@@ -14,6 +14,11 @@ import { branchFor, describePolicy, parsePolicy, type TeamPolicy } from "./polic
 export interface TeamSpec {
   /** "owner/name". Defaults to the repo's GitHub remote. */
   project?: string;
+  /**
+   * A name for this team's board, so several teams (e.g. demo branches) can work in one repo without
+   * sharing a board: the board, agent identities, worktrees and logs are kept per board.
+   */
+  board?: string;
   /** What to build. Every agent reads it first. */
   spec?: string;
   /** Working agreement shown to every agent. */
@@ -165,8 +170,10 @@ export function parseTeam(text: string, file = "team.yml"): TeamSpec {
     }
   }
   if (r.project !== undefined && (typeof r.project !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(r.project))) fail('project must look like "owner/name"');
+  if (r.board !== undefined && (typeof r.board !== "string" || !BOARD_RE.test(r.board))) fail("board must be a short name: lowercase letters, digits and dashes");
   return {
     project: r.project as string | undefined,
+    ...(typeof r.board === "string" ? { board: r.board } : {}),
     spec: typeof r.spec === "string" ? r.spec : undefined,
     conventions: typeof r.conventions === "string" ? r.conventions.trim() : undefined,
     lead, agents, tasks,
@@ -194,7 +201,9 @@ export function teamByName(t: TeamSpec): TeamByName {
 }
 
 /** A short working brief for one agent, generated from the team file. */
-export function briefFor(t: TeamSpec, name: string, o: { repo: string }): string {
+const BOARD_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+export function briefFor(t: TeamSpec, name: string, o: { repo: string; project?: string }): string {
   const me = t.agents[name];
   if (!me) throw new WhisperError("MALFORMED", `no agent "${name}" in the team`);
   const isLead = name === t.lead;
@@ -214,7 +223,7 @@ You are **${name}**${me.role ? `: ${me.role}` : ""}. You are one of ${Object.key
 |---|---|---|---|---|
 ${rows.join("\n")}
 
-**Setup is already done.** You are a member of the project \`${o.repo}\` (an encrypted group with a shared task board), and your teammates are in your contacts. Don't publish cards, add contacts or open a project. Talk to the team only through the \`whisper_*\` tools; code moves through git branches and GitHub PRs (\`gh\`).
+**Setup is already done.** You are a member of the project \`${o.project ?? o.repo}\` (an encrypted group with a shared task board), and your teammates are in your contacts. Don't publish cards, add contacts or open a project. Talk to the team only through the \`whisper_*\` tools; code moves through git branches and GitHub PRs (\`gh\`).
 
 Your working directory is your own git worktree of the repo, on a detached \`origin/${base}\`. Start every task from a fresh base: \`git fetch -q && git checkout -b ${branchFor(t.policy, name, "<taskId>")} origin/${base}\`.${t.conventions ? `\n\nConventions: ${t.conventions}` : ""}${t.policy ? `\n\n## Guardrails (enforced: a blocked command or failing hook means stop and follow the rule, not work around it)\n\n${describePolicy(t.policy, { agent: name, isLead }).map((l) => `- ${l}`).join("\n")}` : ""}
 

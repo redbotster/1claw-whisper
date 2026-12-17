@@ -90,3 +90,20 @@ describe("Coordinator", () => {
     await expect(ca.updateTask("acme/widget", taskId, "done")).rejects.toThrow(/assigned/);
   });
 });
+
+describe("named boards", () => {
+  it("board: in team.yml names the board key; generations come from --fresh", async () => {
+    const { parseTeam, boardKey, boardGeneration } = await import("./index.js");
+    const base = "lead: a\nagents:\n  a: { machine: m }\n";
+    expect(parseTeam(`board: demo-qa\n${base}`).board).toBe("demo-qa");
+    expect(parseTeam(base).board).toBeUndefined();
+    expect(() => parseTeam(`board: Demo QA\n${base}`)).toThrow(/board must be a short name/);
+    expect(boardKey("acme/x", "demo-qa")).toBe("acme/x#demo-qa");
+    expect(boardKey("acme/x")).toBe("acme/x");
+    expect(boardGeneration("acme/x#demo-qa", "acme/x#demo-qa")).toBe(1);
+    expect(boardGeneration("acme/x#demo-qa@3", "acme/x#demo-qa")).toBe(3);
+    expect(boardGeneration("acme/x#demo-qa-2", "acme/x#demo-qa")).toBe(-1);
+    expect(boardGeneration("acme/x", "acme/x#demo-qa")).toBe(-1);
+    expect(boardGeneration("acme/x#demo-qa@2", "acme/x")).toBe(-1);
+  });
+});

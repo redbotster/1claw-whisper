@@ -233,6 +233,14 @@ lead) still needs `/restart`.
 every task that depends on it again; the assignees start on them. Revert the code first if you
 want them to start from scratch.
 
+**Several teams in one repo, and replays.** A `team.yml` with `board: <name>` gets its own board, agent
+identities, worktrees (`.whisper/work/<name>/`) and logs (`.whisper/logs/<name>/`), keyed
+`owner/repo#<name>`. So each branch of a repo can carry its own team, spec and tasks, for example one
+demo per branch with `branches.base` set to that branch. Check the branch out and run `whisper up` as
+usual; each machine on the team checks out the same branch. `whisper up --fresh` on the lead's machine
+starts a new board for the same team (`owner/repo#<name>@2`, then `@3`…): the tasks start again and
+the old board stays readable. The other machines follow the newest board.
+
 **Follow a run from anywhere.** `whisper watch`, in the repo on a machine running `whisper up`, follows
 that machine's log and the board's activity from every machine: claims, PRs, reviews, decisions,
 merges. When every task is done, `whisper up` writes a summary to `.whisper/logs/summary-*.md`: what

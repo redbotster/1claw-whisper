@@ -10,7 +10,7 @@ import { execFile } from "node:child_process";
 import { decodeCard, encodeCard, TransportHub, type ContactCard, type Transport } from "@1claw/whisper-core";
 import { bridgeFor, type A2ABridge, type A2ACall } from "@1claw/whisper-a2a";
 import {
-  a2aOn, acceptInvite, agentFromEnv, agentsOn, briefFor, confirmMethods, Coordinator, createInvite, Emitter, machinesOf, mergeQueue, operatorName, parseTeam, policyHash, resumeInvites, teamByName,
+  a2aOn, acceptInvite, agentFromEnv, agentsOn, boardGeneration, boardKey, briefFor, confirmMethods, Coordinator, createInvite, Emitter, machinesOf, mergeQueue, operatorName, parseTeam, policyHash, resumeInvites, teamByName,
   type Board, type BoardDecision, type BoardPr, type GroupInfo, type HumanAction, type HumanProof, type PasskeyKey, type PresenceEntry, type StoredMessage, type TeamA2ASpec, type TeamByName, type TeamSpec, type WhisperAgent,
 } from "@1claw/whisper-sdk";
 import { agentFiles, claudeSettings, ensureSigningKey, guardStateFor, registerSigningKey, setupWorktreeGit, signingWorks, withQueue, writeJsonAtomic, type AgentFiles } from "./guardrails.js";
@@ -91,7 +91,10 @@ export interface RosterEntry {
 
 export interface HostOptions {
   repoDir: string;
+  /** The GitHub repo, "owner/name". */
   slug: string;
+  /** Lead's machine: open a new board (the next generation) instead of resuming the current one. */
+  fresh?: boolean;
   team: TeamSpec;
   machine: string;
   env?: Record<string, string | undefined>;
@@ -209,7 +212,15 @@ export class TeamHost extends Emitter<HostEvents> {
     return join(this.home, this.profileOf(name));
   }
   profileOf(name: string) {
-    return `${this.o.slug.replace(/[^A-Za-z0-9._-]/g, "_")}.${name}`;
+    return `${this.key.replace(/[^A-Za-z0-9._-]/g, "_")}.${name}`;
+  }
+  /** The board's key: "owner/name", or "owner/name#board" when team.yml names a board. Identities, worktrees and logs are kept per key. */
+  get key(): string {
+    return boardKey(this.o.slug, this.o.team.board);
+  }
+  /** Where this board's logs go: .whisper/logs, or .whisper/logs/<board>. */
+  get logDir(): string {
+    return this.o.team.board ? join(this.o.repoDir, ".whisper", "logs", this.o.team.board) : join(this.o.repoDir, ".whisper", "logs");
   }
   /** Team member names and the operators of the team's machines. */
   private isTeamName(n: string) {
@@ -306,14 +317,14 @@ export class TeamHost extends Emitter<HostEvents> {
     return c === "~" || c.startsWith("~/") ? join(homedir(), c.slice(1)) : isAbsolute(c) ? c : join(this.o.repoDir, c);
   }
   private commandHash(name: string, spec: TeamA2ASpec) {
-    return createHash("sha256").update(JSON.stringify([this.o.slug, name, spec.command, this.commandCwd(spec)])).digest("hex");
+    return createHash("sha256").update(JSON.stringify([this.key, name, spec.command, this.commandCwd(spec)])).digest("hex");
   }
   private get approvalsFile() {
     return join(this.home, "a2a-commands.json");
   }
   private async commandAllowed(name: string, spec: TeamA2ASpec) {
     const ok = JSON.parse(await readFile(this.approvalsFile, "utf8").catch(() => "{}")) as Record<string, string>;
-    return ok[`${this.o.slug}/${name}`] === this.commandHash(name, spec);
+    return ok[`${this.key}/${name}`] === this.commandHash(name, spec);
   }
 
   /** The person here allows a service's command (exactly this command, in this folder) and starts it. */
@@ -321,7 +332,7 @@ export class TeamHost extends Emitter<HostEvents> {
     const svc = this.services.get(name);
     if (!svc?.spec.command) throw new Error(`no A2A service "${name}" with a command on this machine${this.services.size ? ` (here: ${[...this.services.keys()].join(", ")})` : ""}`);
     const ok = JSON.parse(await readFile(this.approvalsFile, "utf8").catch(() => "{}")) as Record<string, string>;
-    ok[`${this.o.slug}/${name}`] = this.commandHash(name, svc.spec);
+    ok[`${this.key}/${name}`] = this.commandHash(name, svc.spec);
     await writeFile(this.approvalsFile, JSON.stringify(ok, null, 2), { mode: 0o600 });
     svc.why = undefined;
     await this.runServiceCommand(svc);
@@ -335,7 +346,7 @@ export class TeamHost extends Emitter<HostEvents> {
       svc.why = `its folder ${cwd} doesn't exist (a2a.${svc.name}.cwd)`;
       return this.log(`${svc.name}: not started: ${svc.why}`, "bad");
     }
-    const logDir = join(this.o.repoDir, ".whisper", "logs");
+    const logDir = this.logDir;
     await mkdir(logDir, { recursive: true });
     const out = createWriteStream(join(logDir, `a2a-${svc.name}.log`), { flags: "a" });
     const proc = spawn("sh", ["-c", spec.command!], { cwd, env: withoutSecrets({ ...process.env, ...this.o.env }), detached: true, stdio: ["ignore", "pipe", "pipe"] });
@@ -442,7 +453,7 @@ export class TeamHost extends Emitter<HostEvents> {
     this.hub = new TransportHub(inner);
     const home = env.WHISPER_HOME ?? join(homedir(), ".whisper");
     this.home = home;
-    const logDir = join(this.o.repoDir, ".whisper", "logs");
+    const logDir = this.logDir;
     await mkdir(logDir, { recursive: true }).catch(() => undefined);
     this.timelineFile = join(logDir, "timeline.jsonl");
     // Board activity already in the timeline (from before a restart) isn't written again.
@@ -474,7 +485,7 @@ export class TeamHost extends Emitter<HostEvents> {
       });
       await resumeInvites(agent);
       const mcp = await serveStableMcp(agent, join(home, profile));
-      const worktree = this.o.worktrees === false ? this.o.repoDir : join(this.o.repoDir, ".whisper", "work", name);
+      const worktree = this.o.worktrees === false ? this.o.repoDir : (this.o.team.board ? join(this.o.repoDir, ".whisper", "work", this.o.team.board, name) : join(this.o.repoDir, ".whisper", "work", name));
       const h: HostedAgent = { name, agent, mcp, worktree, state: "waiting", lines: [], restarts: 0, why: "waiting for the project" };
       this.agents.set(name, h);
       agent.on("group", (g) => void this.onGroup(h, g));
@@ -560,6 +571,7 @@ export class TeamHost extends Emitter<HostEvents> {
     const who = (t: TeamSpec) => JSON.stringify([t.lead, Object.entries(t.agents).map(([n, a]) => [n, a.machine]).sort()]);
     if (who(prev) !== who(next)) throw new Error("team.yml changes who is on the team (agents, machines or the lead): /restart to apply that");
     if (next.project && next.project.toLowerCase() !== this.o.slug.toLowerCase()) throw new Error(`team.yml is for ${next.project}, not ${this.o.slug}`);
+    if ((next.board ?? "") !== (prev.board ?? "")) throw new Error(`team.yml now names board ${next.board ?? "(none)"}, not ${prev.board ?? "(none)"} (another branch checked out?): restart whisper up for that board`);
     const out: string[] = [];
     this.o.team = next;
     const newTasks = next.tasks.filter((t) => !prev.tasks.some((p) => p.id === t.id));
@@ -621,7 +633,8 @@ export class TeamHost extends Emitter<HostEvents> {
   private baseRef?: string;
   private async prepareGit() {
     await this.git(["fetch", "-q", "origin"]).catch((e) => this.log(`git fetch failed: ${(e as Error).message.split("\n")[0]}`, "warn"));
-    this.baseRef = await this.git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).catch(() => "origin/main");
+    const base = this.o.team.policy?.branches.base;
+    this.baseRef = base ? `origin/${base}` : await this.git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).catch(() => "origin/main");
     // Keep the agents' worktrees and logs out of the humans' git status.
     const common = await this.git(["rev-parse", "--git-common-dir"]);
     const exclude = join(this.o.repoDir, common, "info", "exclude");
@@ -702,7 +715,7 @@ export class TeamHost extends Emitter<HostEvents> {
   async writeSummary(board?: Board): Promise<string | undefined> {
     const b = board ?? (await this.board());
     if (!b?.tasks.length) return undefined;
-    const file = join(this.o.repoDir, ".whisper", "logs", `summary-${new Date().toISOString().replace(/[:.]/g, "-")}.md`);
+    const file = join(this.logDir, `summary-${new Date().toISOString().replace(/[:.]/g, "-")}.md`);
     await writeFile(file, runSummary(b, { a2a: this.a2aCalls, machine: this.o.machine }));
     return file;
   }
@@ -741,7 +754,7 @@ export class TeamHost extends Emitter<HostEvents> {
     if (!finished) this.sawUnfinished = true;
     if (finished && this.sawUnfinished) {
       const key = summaryKey(board);
-      const keyFile = join(this.o.repoDir, ".whisper", "logs", ".summary-key");
+      const keyFile = join(this.logDir, ".summary-key");
       this.lastSummary ??= await readFile(keyFile, "utf8").catch(() => "");
       if (key !== this.lastSummary) {
         this.lastSummary = key;
@@ -1144,7 +1157,7 @@ export class TeamHost extends Emitter<HostEvents> {
 
   /** Members of the project group (sent by the lead) become contacts here too, so names resolve. */
   private async onGroup(h: HostedAgent, g: GroupInfo) {
-    if (g.name !== this.o.slug) return;
+    if (boardGeneration(g.name, this.key) < 0) return;
     const full = await h.agent.group(g.id);
     const leadContact = (await h.agent.contacts()).find((c) => c.alias === this.o.team.lead);
     const fromLead = this.local.includes(this.o.team.lead) || (leadContact && full?.members.some((m) => m.id === leadContact.card.id && m.admin));
@@ -1161,8 +1174,13 @@ export class TeamHost extends Emitter<HostEvents> {
 
   // ---------------------------------------------------------------- project
 
-  private async projectGroup(agent: WhisperAgent): Promise<GroupInfo | undefined> {
-    return (await agent.groups()).find((g) => g.name === this.o.slug);
+  /** The project's group: the newest generation of this board (--fresh opens the next). */
+  async projectGroup(agent: WhisperAgent): Promise<GroupInfo | undefined> {
+    return (await agent.groups()).map((g) => [g, boardGeneration(g.name, this.key)] as const).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1])[0]?.[0];
+  }
+  /** Whether a group is (a generation of) this team's board. */
+  isProjectGroup(g: { name: string }): boolean {
+    return boardGeneration(g.name, this.key) > 0;
   }
 
   /** Lead's machine: open the project and create the tasks once every team member is known; add late joiners. */
@@ -1178,7 +1196,11 @@ export class TeamHost extends Emitter<HostEvents> {
     const others = Object.keys(this.o.team.agents).filter((n) => n !== this.o.team.lead);
     const contacts = await lead.agent.contacts();
     const known = others.filter((n) => contacts.some((c) => c.alias === n));
-    const g = await this.projectGroup(lead.agent);
+    let g = await this.projectGroup(lead.agent);
+    // --fresh: open the next generation of this board once, at start.
+    const fresh = this.o.fresh && g;
+    if (this.o.fresh) this.o.fresh = false;
+    if (fresh) g = undefined;
     if (!g) {
       const missing = others.filter((n) => !known.includes(n));
       if (missing.length) {
@@ -1186,9 +1208,11 @@ export class TeamHost extends Emitter<HostEvents> {
         return;
       }
       const ops = this.operatorNames.filter((n) => contacts.some((c) => c.alias === n));
-      await coord.openProject({ repo: this.o.slug, members: [...others, ...ops], team: this.teamWithOperators(ops), conventions: this.o.team.conventions, policy: this.o.team.policy });
-      await this.createMissingTasks(coord, this.o.slug, new Map());
-      this.log(`project ${this.o.slug} opened: ${others.length + 1} agents, ${this.o.team.tasks.length} tasks`, "good");
+      const gens = (await lead.agent.groups()).map((x) => boardGeneration(x.name, this.key)).filter((n) => n > 0);
+      const name = gens.length ? `${this.key}@${Math.max(...gens) + 1}` : this.key;
+      const opened = await coord.openProject({ repo: this.o.slug, name, members: [...others, ...ops], team: this.teamWithOperators(ops), conventions: this.o.team.conventions, policy: this.o.team.policy, defaultBranch: this.o.team.policy?.branches.base });
+      await this.createMissingTasks(coord, opened.groupId, new Map());
+      this.log(`project ${name} opened: ${others.length + 1} agents, ${this.o.team.tasks.length} tasks${gens.length ? " (a fresh board)" : ""}`, "good");
       return;
     }
     const memberIds = new Set(g.members.map((m) => m.id));
@@ -1272,9 +1296,9 @@ export class TeamHost extends Emitter<HostEvents> {
     if (h.proc) throw new Error(`${name} is already running`);
     if (!(await this.projectGroup(h.agent))) throw new Error(`${name} isn't in the project yet`);
     const env = withoutSecrets({ ...process.env, ...this.o.env });
-    let brief = briefFor(this.o.team, name, { repo: this.o.slug });
+    let brief = briefFor(this.o.team, name, { repo: this.o.slug, project: (await this.projectGroup(h.agent))?.name ?? this.key });
     if (resume || h.restarts > 0) brief += "\n\nYou were restarted. Resume: re-read whisper_board and git/PR state before doing anything again.";
-    const logDir = join(this.o.repoDir, ".whisper", "logs");
+    const logDir = this.logDir;
     await mkdir(logDir, { recursive: true });
     h.logFile = join(logDir, `${name}-${new Date().toISOString().replace(/[:.]/g, "-")}.jsonl`);
     const cmd = this.o.agentCommand ?? {

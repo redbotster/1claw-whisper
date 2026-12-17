@@ -788,12 +788,27 @@ export interface TeamByName {
   members: Record<string, Omit<TeamMember, "name"> & { name?: string }>;
 }
 
+/** A team's board key: "owner/name", or "owner/name#board" when team.yml names a board. */
+export function boardKey(slug: string, board?: string): string {
+  return board ? `${slug}#${board}` : slug;
+}
+
+/** The generation of a project group named key or key@n (--fresh opens the next one); -1 if it isn't one. */
+export function boardGeneration(groupName: string, key: string): number {
+  if (groupName.toLowerCase() === key.toLowerCase()) return 1;
+  const m = /^(.*)@(\d+)$/.exec(groupName);
+  return m && m[1]!.toLowerCase() === key.toLowerCase() ? Number(m[2]) : -1;
+}
+
 export class Coordinator {
   constructor(readonly agent: WhisperAgent) {}
 
   private async group(ref: string): Promise<GroupInfo> {
     const g = (await this.agent.group(ref)) ?? (await this.agent.groups()).find((x) => x.name === ref);
     if (!g) {
+      // A board key (owner/name or owner/name#board): the newest generation (whisper up --fresh opens the next).
+      const gens = (await this.agent.groups()).map((x) => [x, boardGeneration(x.name, ref)] as const).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+      if (gens.length) return gens[0]![0];
       const byRepo = [];
       for (const x of await this.agent.groups()) if ((await this.board(x.id)).project?.repo === ref) byRepo.push(x);
       if (byRepo.length === 1) return byRepo[0]!;
@@ -821,10 +836,11 @@ export class Coordinator {
   }
 
   /** Creates a project group for a repo and invites collaborators. Pass a team to enforce roles. */
-  async openProject(o: { repo: string; members: string[]; description?: string; defaultBranch?: string; conventions?: string; team?: TeamByName; policy?: TeamPolicy }): Promise<Board> {
+  /** Opens a project board. `name`: the group's name (default the repo; whisper up uses its board key, e.g. "owner/name#demo@2"). */
+  async openProject(o: { repo: string; name?: string; members: string[]; description?: string; defaultBranch?: string; conventions?: string; team?: TeamByName; policy?: TeamPolicy }): Promise<Board> {
     if (!/^[\w.-]+\/[\w.-]+$/.test(o.repo)) throw new WhisperError("MALFORMED", 'repo must look like "owner/name"');
     const t = o.team ? await this.teamById(o.team) : undefined;
-    const g = await this.agent.createGroup(o.repo, o.members);
+    const g = await this.agent.createGroup(o.name ?? o.repo, o.members);
     await this.agent.sendGroup<ProjectInfoBody>(g.id, CoordinationTypes.ProjectInfo, {
       repo: o.repo, description: o.description, defaultBranch: o.defaultBranch ?? "main",
       conventions: o.conventions ?? "One branch per task (task/<taskId>). Claim files before editing. Open a PR and post a task.result with its URL.",

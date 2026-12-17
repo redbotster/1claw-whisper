@@ -12,7 +12,7 @@ import { homedir, hostname } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { machinesOf, agentsOn, parseTeam, type TeamSpec } from "@1claw/whisper-sdk";
+import { agentsOn, boardKey, machinesOf, parseTeam, type TeamSpec } from "@1claw/whisper-sdk";
 
 const run = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
@@ -32,7 +32,7 @@ function parseArgs(argv: string[]) {
     if (a.startsWith("--")) {
       const [k, v] = a.slice(2).split("=", 2) as [string, string | undefined];
       if (v !== undefined) flags[k] = v;
-      else if (argv[i + 1] && !argv[i + 1]!.startsWith("--") && !["no-start", "help", "check", "no-worktrees", "ci", "summary", "all", "reject"].includes(k)) flags[k] = argv[++i]!;
+      else if (argv[i + 1] && !argv[i + 1]!.startsWith("--") && !["no-start", "help", "check", "no-worktrees", "ci", "summary", "all", "reject", "fresh"].includes(k)) flags[k] = argv[++i]!;
       else flags[k] = true;
     } else rest.push(a);
   }
@@ -45,7 +45,10 @@ const USAGE = `whisper: encrypted agent-to-agent coordination
       Run this machine's agents for a repo with a .whisper/team.yml, in one TUI.
       On the lead's machine it prints a pairing code; on the others pass --join CODE.
       Options: --no-start (don't start the coding agents), --dir PATH (where to clone),
-               --check (preflight only)
+               --check (preflight only), --fresh (lead's machine: start a new board, e.g. to
+               replay a demo; the old one stays readable)
+      A team.yml with board: NAME gets its own board, agents, worktrees and logs, so several
+      teams (e.g. one per branch) can work in one repo.
   whisper init [owner/name]     write a starter .whisper/team.yml in this repo
   whisper policy [show|check|apply] [--repo owner/name]
       show: the guardrails in team.yml, check: whether GitHub enforces them,
@@ -70,6 +73,12 @@ const cmd = rest.shift() ?? "help";
 
 async function git(args: string[], cwd?: string) {
   return (await run("git", args, { cwd })).stdout.trim();
+}
+
+/** The board team.yml names in a checkout (board: NAME), if any. */
+async function boardIn(dir: string): Promise<string | undefined> {
+  const t = await readFile(join(dir, ".whisper", "team.yml"), "utf8").catch(() => "");
+  return /^board:\s*["']?([a-z0-9][a-z0-9-]*)["']?\s*(#.*)?$/m.exec(t)?.[1];
 }
 
 /** owner/name from a git remote URL. */
@@ -216,7 +225,7 @@ async function up() {
   const { upgradePath } = await import("./upgrade.js");
   const { serveA2A } = await import("./a2a.js");
   say("connecting to Logos (status.prod fleet)…");
-  const host = new TeamHost({ repoDir: root, slug, team, machine: machine!, joinCode: typeof flags.join === "string" ? flags.join : undefined, autoStart: !noStart });
+  const host = new TeamHost({ repoDir: root, slug, team, machine: machine!, joinCode: typeof flags.join === "string" ? flags.join : undefined, autoStart: !noStart, fresh: flags.fresh === true });
   const early: string[] = [];
   const onEarly = (t: string) => early.push(t);
   host.on("log", onEarly);
@@ -378,7 +387,8 @@ async function watch() {
   const repo = await repoHere(process.env.INIT_CWD ?? process.cwd());
   const dir = typeof flags.dir === "string" ? flags.dir : repo?.root ?? (typeof flags.repo === "string" ? join(homedir(), basename(flags.repo)) : undefined);
   if (!dir) die("not in a repo", "run it inside the repo whisper up runs for (or --repo owner/name)");
-  const logs = join(dir!, ".whisper", "logs");
+  const board = await boardIn(dir!);
+  const logs = board ? join(dir!, ".whisper", "logs", board) : join(dir!, ".whisper", "logs");
   const { readdir, stat, open } = await import("node:fs/promises");
   if (flags.summary) {
     const last = (await readdir(logs).catch(() => [] as string[])).filter((f) => /^summary-.*\.md$/.test(f)).sort().at(-1);
@@ -432,7 +442,8 @@ async function operatorTool(name: string, args: (slug: string) => Record<string,
   const slug = typeof flags.repo === "string" ? flags.repo : repo?.slug;
   if (!slug) die("which repo?", "run it inside the repo whisper up runs for, or pass --repo owner/name");
   const home = process.env.WHISPER_HOME ?? join(homedir(), ".whisper");
-  const endpointFile = join(home, `${slug!.replace(/[^A-Za-z0-9._-]/g, "_")}.operator`, "mcp-endpoint.json");
+  const key = boardKey(slug!, repo?.root ? await boardIn(repo.root) : undefined);
+  const endpointFile = join(home, `${key.replace(/[^A-Za-z0-9._-]/g, "_")}.operator`, "mcp-endpoint.json");
   const ep = await readFile(endpointFile, "utf8").then((t) => JSON.parse(t) as { port: number; token: string }).catch(() => undefined);
   if (!ep) die(`whisper up hasn't run for ${slug} on this machine`, "start it: whisper up");
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");

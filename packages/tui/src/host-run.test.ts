@@ -78,6 +78,39 @@ async function host(text = yml(), extra: Partial<ConstructorParameters<typeof Te
 }
 
 describe("whisper up while it runs", () => {
+  it("board: NAME keeps its own identities, logs and board; --fresh opens the next generation", async () => {
+    const text = `board: demo-hitl\n${yml()}`;
+    const { h, dir } = await host(text);
+    expect(h.key).toBe("acme/x#demo-hitl");
+    const first = (await h.board())!;
+    expect((await h.projectGroup(h.agents.get("lead")!.agent))!.name).toBe("acme/x#demo-hitl");
+    expect(first.tasks.map((t) => t.key)).toEqual(["t1"]);
+    expect(readdirSync(join(dir, "home")).filter((f) => f.endsWith(".lead"))).toEqual(["acme_x_demo-hitl.lead"]);
+    expect(readdirSync(join(dir, ".whisper", "logs", "demo-hitl"))).toContain("timeline.jsonl");
+    await expect(h.reload(parseTeam(yml()))).rejects.toThrow(/board/);
+    await h.stop();
+    hosts.splice(hosts.indexOf(h), 1);
+    // The same machine, --fresh: same identities, a new board with the tasks again.
+    const bus = new MemoryBus();
+    const again = (fresh: boolean) => new TeamHost({ repoDir: dir, slug: "acme/x", team: parseTeam(text), machine: "laptop", env: { WHISPER_HOME: join(dir, "home") }, transport: () => new MemoryTransport(bus), agentCommand: fakeAgent, worktrees: false, openBrowser: false, fresh });
+    const h2 = again(true);
+    hosts.push(h2);
+    await h2.start();
+    await until(async () => (await h2.projectGroup(h2.agents.get("lead")!.agent))?.name === "acme/x#demo-hitl@2");
+    await until(async () => (await h2.board())?.tasks.length === 1);
+    const second = (await h2.board())!;
+    expect(second.groupId).not.toBe(first.groupId);
+    expect(second.tasks[0]!.taskId).not.toBe(first.tasks[0]!.taskId);
+    await h2.stop();
+    hosts.splice(hosts.indexOf(h2), 1);
+    // Without --fresh, it resumes the newest board.
+    const h3 = again(false);
+    hosts.push(h3);
+    await h3.start();
+    await until(async () => (await h3.board())?.groupId === second.groupId);
+    expect((await h3.board())!.tasks).toHaveLength(1);
+  }, 30_000);
+
   it("/reload adds new tasks by key and wakes the finished agent they're for; refuses team changes", async () => {
     const { h, dir, logs } = await host();
     const changes = await h.reload(parseTeam(yml("", "  - { id: t1, title: First, assignee: dev }\n  - { id: t2, title: Second, assignee: dev }\n")));
