@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { MemoryBus, MemoryTransport } from "@1claw/whisper-transport-memory";
-import { challengeOf, Coordinator, parseTeam, type HumanAction, type PasskeyKey, type PasskeyProof } from "@1claw/whisper-sdk";
+import { challengeOf, Coordinator, oneClawActionOf, parseTeam, receiptKeyId, type HumanAction, type PasskeyKey, type PasskeyProof } from "@1claw/whisper-sdk";
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { OneClaw } from "./oneclaw.js";
 import { TeamHost } from "./host.js";
@@ -187,42 +187,72 @@ describe("whisper up while it runs", () => {
     expect((await h.board())!.decisions[1]!.answer).toBeUndefined();
   }, 30_000);
 
-  it("with 1Claw, the person approves in 1Claw; agents never see the 1Claw key", async () => {
-    const calls: string[] = [];
-    let decided = false;
-    const fake: typeof fetch = async (input, init) => {
-      const url = String(input);
-      calls.push(`${init?.method ?? "GET"} ${new URL(url).pathname}`);
-      const j = (v: unknown) => new Response(JSON.stringify(v), { status: 200, headers: { "content-type": "application/json" } });
-      if (url.endsWith("/v1/auth/agent-token")) return j({ access_token: "jwt", expires_in: 900 });
-      if (url.endsWith("/v1/approvals/request")) {
-        const b = JSON.parse(String(init?.body));
-        expect(b).toMatchObject({ action: "whisper.approve", declared_risk_tier: 2, payload: { repo: "acme/x", kind: "stage", number: 7, ok: true } });
-        expect(b.summary.title).toContain("Approve PR #7");
-        return new Response(JSON.stringify({ id: "apr_123", risk_tier: 2 }), { status: 202 });
-      }
-      if (url.endsWith("/v1/approvals/apr_123")) return j({ id: "apr_123", status: decided ? "approved" : "pending", decided_by: "kevin", risk_tier: 2 });
-      return new Response("{}", { status: 404 });
+  it("with 1Claw, the person approves in 1Claw; the signed receipt is checked; agents never see the 1Claw key", async () => {
+    // A stand-in for 1Claw: real Ed25519 receipts over the challenge whisper up sends.
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const x = (publicKey.export({ format: "jwk" }) as { x: string }).x;
+    const kid = receiptKeyId(x);
+    const approver = "8d1c3a52-6f0e-4b7a-9c1d-2e3f4a5b6c7d";
+    const enc = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
+    const receiptFor = (id: string, action: HumanAction, challenge: string) => {
+      const head = enc({ alg: "EdDSA", kid, typ: "1claw-approval-receipt+jwt" });
+      const body = enc({ v: 1, approval_id: id, org_id: "org-1", agent_id: "ag", action: oneClawActionOf(action), target_type: "pull_request", target_id: "acme/x#7", challenge, summary_sha256: "0".repeat(64), decision: "approved", decided_by: approver, decided_at: "2026-12-16T17:00:00Z", auth_method: "passkey", risk_tier: 2, iat: 1797440400 });
+      return `${head}.${body}.${sign(null, Buffer.from(`${head}.${body}`), privateKey).toString("base64url")}`;
     };
-    const text = yml("policy:\n  confirm: [1claw]\n  stages:\n    - review\n    - human\n");
+    const calls: string[] = [];
+    const approvals = new Map<string, { action: HumanAction; challenge: string; decided: boolean; receipt: boolean }>();
+    const fake: typeof fetch = async (input, init) => {
+      const u = new URL(String(input));
+      calls.push(`${init?.method ?? "GET"} ${u.pathname}${u.search}`);
+      const j = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json" } });
+      if (u.pathname === "/v1/auth/agent-token") return j({ access_token: "jwt", expires_in: 900 });
+      if (u.pathname === "/v1/approvals/request") {
+        const b = JSON.parse(String(init?.body));
+        expect(b).toMatchObject({ action: "whisper.approve", declared_risk_tier: 2, payload: { repo: "acme/x", kind: "stage", ok: true } });
+        expect(b.summary.title).toContain(`Approve PR #${b.payload.number}`);
+        const { kind, group, number, ok, head } = b.payload;
+        const action = { kind, group, number, ok, ...(head ? { head } : {}) } as HumanAction;
+        expect(b.challenge).toBe(challengeOf(action));
+        const id = `apr_${number}`;
+        approvals.set(id, { action, challenge: b.challenge, decided: false, receipt: number === 7 });
+        return j({ id, risk_tier: 2 }, 202);
+      }
+      const m = /^\/v1\/approvals\/(apr_\d+)\/status$/.exec(u.pathname);
+      const a = m && approvals.get(m[1]!);
+      if (a) {
+        expect(u.searchParams.get("wait")).toBe("30");
+        return j({ id: m![1], status: a.decided ? "approved" : "pending", decided_by: approver, risk_tier: 2, ...(a.decided && a.receipt ? { receipt: receiptFor(m![1]!, a.action, a.challenge), receipt_kid: kid } : {}) });
+      }
+      return j({}, 404);
+    };
+    const text = yml(`policy:\n  confirm: [1claw]\n  oneclaw:\n    approvers: [${approver}]\n    keys:\n      - {kid: ${kid}, x: ${x}}\n  stages:\n    - review\n    - human\n`);
     const dir0 = mkdtempSync(join(tmpdir(), "whisper-env-"));
     const envProbe = { bin: process.execPath, args: () => ["-e", `require("fs").writeFileSync(${JSON.stringify(join(dir0, "env.txt"))}, process.env.ONECLAW_AGENT_API_KEY ?? "none"); console.log(JSON.stringify({type:"result",subtype:"success"}))`] };
     const { h, coord } = await host(text, { oneClaw: new OneClaw({ apiKey: "ocv_x", baseUrl: "https://api.1claw.test" }, { fetch: fake, pollMs: 20 }), env: { ONECLAW_AGENT_API_KEY: "ocv_secret" }, agentCommand: envProbe });
     expect(readFileSync(join(dir0, "env.txt"), "utf8")).toBe("none");
     const board = (await h.board())!;
-    await coord("lead").prOpened(board.groupId, { number: 7, title: "lib", reviewer: "dev" });
-    await until(async () => (await h.board())!.prs.length === 1);
-    await coord("dev").review(board.groupId, 7, "approved", "ok");
-    await until(async () => (await h.board())!.prs[0]!.reviews.length === 1);
+    for (const n of [7, 8]) {
+      await coord("lead").prOpened(board.groupId, { number: n, title: "lib", reviewer: "dev" });
+      await until(async () => (await h.board())!.prs.length === n - 6);
+      await coord("dev").review(board.groupId, n, "approved", "ok");
+      await until(async () => (await h.board())!.prs.find((p) => p.number === n)!.reviews.length === 1);
+    }
     const r = await h.humanApprove(7, true, undefined, "remote");
     expect(r.pending?.via).toBe("1claw");
     expect(r.text).toMatch(/approves it in 1Claw/);
-    await until(() => [...h.confirmations.values()].some((c) => c.approvalId === "apr_123"));
+    await until(() => [...h.confirmations.values()].some((c) => c.approvalId === "apr_7"));
     expect((await h.board())!.prs[0]!.stages).toHaveLength(0);
-    decided = true;
+    approvals.get("apr_7")!.decided = true;
     await r.done;
+    // Every machine checked the receipt: the lead's board shows it confirmed with 1Claw.
     await until(async () => (await coord("lead").board(board.groupId)).prs[0]!.stages.some((s) => s.stage === "human" && s.via === "1claw"));
     expect(calls).toContain("POST /v1/approvals/request");
+    // 1Claw approves #8 but sends no receipt: the policy needs one, so nothing is sent.
+    const r8 = await h.humanApprove(8, true, undefined, "remote");
+    await until(() => approvals.has("apr_8"));
+    approvals.get("apr_8")!.decided = true;
+    await expect(r8.done).rejects.toThrow(/no signed receipt/);
+    expect((await h.board())!.prs.find((p) => p.number === 8)!.stages).toHaveLength(0);
   }, 30_000);
 
   it("writes a timeline and, once every task is done, a run summary", async () => {

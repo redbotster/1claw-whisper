@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { WhisperError } from "@1claw/whisper-core";
-import { CONFIRM_METHODS, type ConfirmMethod } from "./human.js";
+import { CONFIRM_METHODS, receiptKeyId, type ConfirmMethod, type OneClawTrust, type ReceiptKey } from "./human.js";
 
 /**
  * Guardrails for a team (the `policy:` section of .whisper/team.yml). One description, enforced in four
@@ -33,6 +33,8 @@ export interface TeamPolicy {
    * typing in the TUI counts on its own. Without "tui", every board checks for a passkey or 1Claw proof.
    */
   confirm?: ConfirmMethod[];
+  /** Whose 1Claw approvals count: 1Claw user ids (approvers), optionally an org and extra receipt keys. */
+  oneclaw?: OneClawTrust;
 }
 
 /** The confirmation methods a policy accepts (all of them when it doesn't say). */
@@ -106,7 +108,7 @@ export function parsePolicy(raw: unknown, o: { agents: string[]; machines: strin
   const known = (m: Record<string, unknown>, keys: string[], where: string) => {
     for (const k of Object.keys(m)) if (!keys.includes(k)) fail(`${where}${where ? "." : ""}${k} is not a setting (use ${keys.join(", ")})`);
   };
-  known(r, ["branches", "commits", "paths", "stages", "merge", "limits", "github", "confirm"], "");
+  known(r, ["branches", "commits", "paths", "stages", "merge", "limits", "github", "confirm", "oneclaw"], "");
 
   const b = obj("branches");
   known(b, ["base", "protected", "name"], "branches");
@@ -205,6 +207,30 @@ export function parsePolicy(raw: unknown, o: { agents: string[]; machines: strin
     if (!cf.length) fail(`confirm must list at least one of ${CONFIRM_METHODS.join(", ")}`);
     for (const m of cf) if (!CONFIRM_METHODS.includes(m as ConfirmMethod)) fail(`confirm: "${m}" is not a method (use ${CONFIRM_METHODS.join(", ")})`);
     p.confirm = [...new Set(cf as ConfirmMethod[])];
+  }
+
+  if (r.oneclaw !== undefined && r.oneclaw !== null) {
+    const oc = obj("oneclaw");
+    known(oc, ["approvers", "org", "keys", "auth"], "oneclaw");
+    const t: OneClawTrust = {};
+    const approvers = strs(oc.approvers, "oneclaw.approvers");
+    if (approvers) t.approvers = [...new Set(approvers.map((x) => x.trim().toLowerCase()).filter(Boolean))];
+    if (oc.org !== undefined) {
+      if (typeof oc.org !== "string" || !oc.org.trim()) fail("oneclaw.org must be a 1Claw organization id");
+      t.org = (oc.org as string).trim();
+    }
+    const auth = strs(oc.auth, "oneclaw.auth");
+    if (auth) t.auth = auth;
+    if (oc.keys !== undefined) {
+      if (!Array.isArray(oc.keys)) fail("oneclaw.keys must be a list of {kid, x}");
+      t.keys = (oc.keys as unknown[]).map((k, i): ReceiptKey => {
+        const m = (k ?? {}) as Record<string, unknown>;
+        if (typeof m.kid !== "string" || typeof m.x !== "string") fail(`oneclaw.keys[${i}] needs kid and x`);
+        if (receiptKeyId(m.x as string) !== m.kid) fail(`oneclaw.keys[${i}]: kid isn't the thumbprint of x`);
+        return { kid: m.kid as string, x: m.x as string, ...(typeof (m.retiredAt ?? m.retired_at) === "string" ? { retiredAt: (m.retiredAt ?? m.retired_at) as string } : {}) };
+      });
+    }
+    p.oneclaw = t;
   }
   return p;
 }

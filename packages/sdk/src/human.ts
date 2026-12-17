@@ -8,9 +8,10 @@ import { createHash, createPublicKey, verify } from "node:crypto";
  * - passkey: a WebAuthn assertion (Touch ID, Windows Hello, a security key) over the exact action.
  *   Every machine on the team checks it against the operator's registered public key, so it holds
  *   even if the operator's machine or Whisper identity is compromised.
- * - 1claw: an approval decided in 1Claw (dashboard, mobile app with Face ID, SMS for low-risk tiers).
- *   The operator's machine checked it with 1Claw; other machines see the approval id but can't check
- *   it themselves, so it is as strong as the operator's machine.
+ * - 1claw: an approval decided in 1Claw (dashboard or mobile app, stepped up with a passkey, TOTP or
+ *   password). 1Claw signs a receipt (Ed25519 JWS) over the action's challenge, the decision and who
+ *   decided; every machine checks it against 1Claw's pinned keys and the team's listed approvers.
+ *   Without a receipt (older 1Claw), a 1Claw approval counts no more than typing in the TUI.
  */
 export type HumanProof = PasskeyProof | OneClawProof;
 
@@ -31,6 +32,8 @@ export interface OneClawProof {
   /** Who decided, as 1Claw reported it. */
   decidedBy?: string;
   riskTier?: number;
+  /** 1Claw's signed approval receipt (compact JWS). What makes the approval checkable on every machine. */
+  receipt?: string;
 }
 
 /** How a person may confirm. tui: typing in the TUI is enough (no proof). */
@@ -121,7 +124,8 @@ export function readProof(v: unknown): HumanProof | undefined {
   if (p.kind === "1claw") {
     const approvalId = s("approvalId", 200);
     if (!approvalId) return undefined;
-    return { kind: "1claw", approvalId, decidedAt: s("decidedAt", 64), decidedBy: s("decidedBy", 200), riskTier: Number.isInteger(p.riskTier) ? (p.riskTier as number) : undefined };
+    const receipt = s("receipt", 8192);
+    return { kind: "1claw", approvalId, decidedAt: s("decidedAt", 64), decidedBy: s("decidedBy", 200), riskTier: Number.isInteger(p.riskTier) ? (p.riskTier as number) : undefined, ...(receipt ? { receipt } : {}) };
   }
   return undefined;
 }
@@ -147,13 +151,130 @@ export function checkHumanProof(o: {
   keys: readonly PasskeyKey[];
   action: HumanAction;
   proof: HumanProof | undefined;
+  oneclaw?: OneClawTrust;
 }): { ok: true; via: ConfirmMethod } | { ok: false; reason: string } {
   const { proof } = o;
   if (!proof) return o.confirm.includes("tui") ? { ok: true, via: "tui" } : { ok: false, reason: `needs a person's confirmation (${o.confirm.join(" or ")})` };
   if (!o.confirm.includes(proof.kind)) return o.confirm.includes("tui") ? { ok: true, via: "tui" } : { ok: false, reason: `the team doesn't accept ${proof.kind} confirmations (policy.confirm: ${o.confirm.join(", ")})` };
-  if (proof.kind === "1claw") return { ok: true, via: "1claw" };
+  if (proof.kind === "1claw") {
+    // Only a receipt is checkable here. Without one (or with a bad one) it is the operator's word, like the TUI.
+    const v = proof.receipt ? verifyOneClawReceipt(proof.receipt, { approvalId: proof.approvalId, action: o.action, trust: o.oneclaw }) : { ok: false as const, reason: "1Claw approval without a signed receipt" };
+    if (v.ok) return { ok: true, via: "1claw" };
+    return o.confirm.includes("tui") ? { ok: true, via: "tui" } : v;
+  }
   const key = o.keys.find((k) => k.credentialId === proof.credentialId);
   if (!key) return { ok: false, reason: "signed with a passkey this person hasn't registered" };
   const v = verifyPasskey(proof, key, o.action);
   return v.ok ? { ok: true, via: "passkey" } : v;
+}
+
+// ---- 1Claw approval receipts (https://1claw.co/docs/treasury/approval-receipts) ----
+
+/** A 1Claw receipt-signing key (Ed25519). kid is its RFC 7638 thumbprint. */
+export interface ReceiptKey {
+  kid: string;
+  /** base64url Ed25519 public key (the JWK's x). */
+  x: string;
+  /** A retired key still checks receipts issued before this time. */
+  retiredAt?: string;
+}
+
+/** 1Claw's receipt keys, pinned (also listed at https://api.1claw.co/.well-known/approval-receipt-keys.json). */
+export const ONECLAW_RECEIPT_KEYS: readonly ReceiptKey[] = [
+  { kid: "iKmk-RvdPi6yLY43tgVPPCWVJmENctolui2Ui8UUe5o", x: "By_sWO6SXGY8ZFAK3gEjzsR3tABJC9xQtdoJa5ozPLg" },
+];
+export const ONECLAW_RECEIPT_TYP = "1claw-approval-receipt+jwt";
+/** Step-ups that count as a person approving (session alone, email links and SMS replies don't). */
+export const ONECLAW_STEP_UPS: readonly string[] = ["passkey", "totp", "password"];
+
+/** Which 1Claw approvals a team trusts. approvers is required: without it any 1Claw user could approve. */
+export interface OneClawTrust {
+  /** 1Claw user ids (UUIDs) whose approvals count. */
+  approvers?: readonly string[];
+  /** 1Claw organization id the approval must come from. */
+  org?: string;
+  /** Receipt keys in addition to the pinned ones (for a key 1Claw added after this release). */
+  keys?: readonly ReceiptKey[];
+  /** Accepted auth_method values. Default ONECLAW_STEP_UPS. */
+  auth?: readonly string[];
+}
+
+export interface OneClawReceipt {
+  v: number;
+  approval_id: string;
+  org_id: string;
+  agent_id: string;
+  action: string;
+  target_type: string;
+  target_id: string;
+  challenge: string;
+  summary_sha256: string;
+  decision: string;
+  decided_by: string;
+  decided_at: string;
+  auth_method: string;
+  risk_tier: number;
+  iat: number;
+}
+
+/** The 1Claw action name for a human action. */
+export function oneClawActionOf(a: HumanAction): string {
+  return a.kind === "decide" ? "whisper.decide" : a.kind === "stage" ? "whisper.approve" : "whisper.passkey_add";
+}
+
+/** RFC 7638 thumbprint of an Ed25519 public key. */
+export function receiptKeyId(x: string): string {
+  return b64u(createHash("sha256").update(JSON.stringify({ crv: "Ed25519", kty: "OKP", x })).digest());
+}
+
+/** Reads a receipt's payload without checking it (to show who decided). */
+export function readReceipt(jws: string): OneClawReceipt | undefined {
+  try {
+    return JSON.parse(unb64u(jws.split(".")[1] ?? "").toString("utf8")) as OneClawReceipt;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Checks a 1Claw approval receipt offline: signed by a known 1Claw key whose kid is its thumbprint,
+ * for this approval, over `challengeOf(action)`, approved with a step-up by a listed approver.
+ */
+export function verifyOneClawReceipt(jws: string, o: { approvalId: string; action: HumanAction; trust?: OneClawTrust }): { ok: true; receipt: OneClawReceipt } | { ok: false; reason: string } {
+  const bad = (reason: string) => ({ ok: false as const, reason: `1Claw receipt: ${reason}` });
+  // Trust comes from the board's policy, which arrives in a message: take only well-formed lists.
+  const list = <T>(v: unknown, ok: (x: unknown) => boolean): T[] | undefined => (Array.isArray(v) ? (v.filter(ok) as T[]) : undefined);
+  const isStr = (x: unknown) => typeof x === "string";
+  const approvers = (list<string>(o.trust?.approvers, isStr) ?? []).map((x) => x.toLowerCase());
+  const extraKeys = list<ReceiptKey>(o.trust?.keys, (k) => !!k && typeof k === "object" && isStr((k as ReceiptKey).kid) && isStr((k as ReceiptKey).x)) ?? [];
+  const auth = list<string>(o.trust?.auth, isStr) ?? ONECLAW_STEP_UPS;
+  const org = typeof o.trust?.org === "string" ? o.trust.org : undefined;
+  try {
+    const parts = jws.split(".");
+    if (parts.length !== 3 || parts.some((x) => !/^[A-Za-z0-9_-]+$/.test(x))) return bad("malformed");
+    const header = JSON.parse(unb64u(parts[0]!).toString("utf8")) as { alg?: string; kid?: string; typ?: string };
+    if (header.alg !== "EdDSA") return bad(`unexpected algorithm ${header.alg}`);
+    if (header.typ !== ONECLAW_RECEIPT_TYP) return bad(`not an approval receipt (typ ${header.typ})`);
+    const key = [...ONECLAW_RECEIPT_KEYS, ...extraKeys].find((k) => k.kid === header.kid);
+    if (!key) return bad(`signed with an unknown key ${header.kid}`);
+    if (key.retiredAt !== undefined && typeof key.retiredAt !== "string") return bad("malformed key");
+    if (receiptKeyId(key.x) !== key.kid) return bad(`key ${key.kid} doesn't match its id`);
+    const pub = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: key.x }, format: "jwk" });
+    if (!verify(null, Buffer.from(`${parts[0]}.${parts[1]}`, "ascii"), pub, unb64u(parts[2]!))) return bad("bad signature");
+    const r = JSON.parse(unb64u(parts[1]!).toString("utf8")) as OneClawReceipt;
+    if (r.v !== 1) return bad(`unknown version ${r.v}`);
+    if (key.retiredAt && !(Number.isFinite(r.iat) && r.iat * 1000 <= Date.parse(key.retiredAt))) return bad(`signed with key ${key.kid} after it was retired`);
+    if (r.approval_id !== o.approvalId) return bad("for a different approval");
+    if (r.challenge !== challengeOf(o.action)) return bad("approves something else (challenge doesn't match)");
+    if (r.action !== oneClawActionOf(o.action)) return bad(`for action ${r.action}, not ${oneClawActionOf(o.action)}`);
+    if (r.decision !== "approved") return bad(`the person ${r.decision === "rejected" ? "rejected it" : `decided ${r.decision}`}`);
+    if (!auth.includes(r.auth_method)) return bad(`approved with ${r.auth_method}, not a step-up (${auth.join(", ")})`);
+    if (!Number.isInteger(r.risk_tier) || r.risk_tier < 2) return bad(`approved at risk tier ${r.risk_tier}, below 2`);
+    if (org && r.org_id !== org) return bad(`from 1Claw org ${r.org_id}, not the team's`);
+    if (!approvers.length) return bad(`the team lists no 1Claw approvers (add policy.oneclaw.approvers: [${r.decided_by}])`);
+    if (typeof r.decided_by !== "string" || !approvers.includes(r.decided_by.toLowerCase())) return bad(`decided by ${r.decided_by}, who isn't in policy.oneclaw.approvers`);
+    return { ok: true, receipt: r };
+  } catch (e) {
+    return bad(`malformed (${(e as Error).message})`);
+  }
 }

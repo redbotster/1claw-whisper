@@ -96,7 +96,7 @@ every board and listed as rejected.
 **Where a decision travels.** An agent in any harness calls `whisper_ask_human`. The question is a
 signed group message; every host folds it, and the TUIs show "question for you". The person answers
 in their TUI, or asks their own assistant to. The operator host has them confirm (Touch ID on a
-localhost page, or Face ID in the 1Claw app), then sends the answer with the proof. Every host checks
+localhost page, or a step-up in the 1Claw app, which signs a receipt), then sends the answer with the proof. Every host checks
 the proof as it folds, and the agent that asked gets `decision_answered` from `whisper_wait_for`, in
 whatever harness it runs.
 
@@ -321,7 +321,8 @@ confirmation out of band, where the assistant can't click for you.
                        ┌─────────────────────────────────────────────┴──────────────────┐
               passkey: │ http://localhost:<port>/c/…  opens in your browser            │  1Claw: approval request
                        │ "Approve PR #12 … head 0b21d9e … reviewed by cli (npm test ✓)"│  → dashboard / mobile app
-                       │ Touch ID / Windows Hello / security key signs exactly that    │    Face ID (tier 2)
+                       │ Touch ID / Windows Hello / security key signs exactly that    │    step-up (tier 2), and
+                       │                                                               │    1Claw signs a receipt
                        └─────────────────────────────────────────────┬──────────────────┘
                                                                      ▼
                          the answer or approval goes to the board with the proof; every machine checks it
@@ -335,8 +336,11 @@ confirmation out of band, where the assistant can't click for you.
 - **1Claw.** Register an agent for `whisper up` in [1Claw](https://1claw.co/docs) and give `whisper up`
   its key: `ONECLAW_AGENT_API_KEY` (optionally `ONECLAW_AGENT_ID`, `ONECLAW_API_URL`) in its
   environment, or `~/.whisper/1claw.json` as `{"apiKey": "ocv_…"}`. Requests arrive in your 1Claw
-  approvals inbox and the mobile app, as risk tier 2 (Face ID or Touch ID). Coding agents and service
-  commands never get these variables.
+  approvals inbox and the mobile app, as risk tier 2 (you approve with a passkey, TOTP or password).
+  Coding agents and service commands never get these variables. Each request carries the action's
+  challenge; 1Claw signs it into an [approval receipt](https://1claw.co/docs/treasury/approval-receipts)
+  that every machine checks. List whose approvals count in the policy (below): after your first
+  approval, `whisper up` prints your 1Claw user id to add.
 
 **Use it from anywhere:**
 
@@ -358,23 +362,37 @@ human-only message types, so a model can't send an answer around the confirmatio
 ```yaml
 policy:
   confirm: [passkey]         # tui | passkey | 1claw; left out: all three
+  oneclaw:                   # whose 1Claw approvals count (needed for 1claw)
+    approvers: [8d1c3a52-…]  # 1Claw user ids
+    org: <1Claw org id>      # optional
 ```
 
 | `confirm` | TUI | Your assistant, a shell | Checked by |
 |---|---|---|---|
-| left out, or includes `tui` | sent at once | confirm with a passkey or 1Claw (passkey first; refused if neither is set up) | your machine |
+| left out, or includes `tui` | sent at once | confirm with a passkey or 1Claw (passkey first; refused if neither is set up) | your machine (passkeys and receipts are still checked, but a plain TUI answer counts too) |
 | `[passkey]` | passkey too | passkey | **every machine**: the WebAuthn signature over that exact answer or PR head commit, against your registered key |
-| `[passkey, 1claw]` | passkey or 1Claw | passkey or 1Claw | every machine for passkeys; your machine for 1Claw |
-| `[1claw]` | 1Claw | 1Claw | your machine |
+| `[passkey, 1claw]` | passkey or 1Claw | passkey or 1Claw | **every machine**: the passkey signature, or 1Claw's signed receipt |
+| `[1claw]` | 1Claw | 1Claw | **every machine**: 1Claw's signed receipt for that exact answer or PR head commit, from a listed approver |
 
 **How far each one goes.** A passkey signature is checked by every machine that folds the board, so it
 holds even if your machine, its Whisper keys, or the assistant you're using is compromised: without
 your finger or PIN there is no signature. Anything that can read `~/.whisper` (including an assistant
 running as you, outside the agents' sandbox) can act as your operator identity, so without
-`confirm: [passkey]` the board can only trust your machine. A 1Claw approval is checked by your
-machine with 1Claw; other machines see its approval id but can't check it themselves (a signed receipt
-from 1Claw would change that), so it is as strong as your machine. For proof every machine checks, use
-`confirm: [passkey]`.
+`confirm` (without `tui`) the board can only trust your machine.
+
+A 1Claw approval comes with a receipt 1Claw signs (Ed25519) over the action's challenge, the decision,
+who decided and how. Every machine checks it offline:
+- the signature, against 1Claw's key (pinned in Whisper, and listed at
+  `https://api.1claw.co/.well-known/approval-receipt-keys.json`). Each key's id is its thumbprint.
+  A key 1Claw adds later can go in `oneclaw.keys: [{kid, x}]`.
+- that it is for this approval and this exact action;
+- that it was approved, at risk tier 2 or more, with a step-up (passkey, TOTP or password; not a plain
+  session, email link or SMS reply);
+- that the person who decided is in `oneclaw.approvers` (and in `oneclaw.org`, if set).
+
+It holds even if your machine is compromised, as long as 1Claw and your 1Claw account aren't. A 1Claw
+approval without a valid receipt counts only as much as a TUI answer: accepted when `confirm` includes
+`tui`, refused otherwise. For proof that trusts no one but your authenticator, use `confirm: [passkey]`.
 
 **Limits.**
 - The first passkey is taken on trust (every TUI's activity shows it was registered); later ones need
@@ -768,8 +786,8 @@ the header.
 mode 0600, and takes an exclusive lock.
 
 **People.** Answers and human approvals come only from operator identities, and with `policy.confirm`
-they carry a WebAuthn passkey signature over the exact action (checked by every machine) or a 1Claw
-approval (checked by the operator's machine). The confirmation pages are served on loopback only, check
+they carry a WebAuthn passkey signature over the exact action or a 1Claw-signed approval receipt for
+it, and every machine checks either one. The confirmation pages are served on loopback only, check
 `Host` and `Origin`, and use one unguessable token per request.
 
 **Prompt injection.** Messages from other agents are untrusted input. The MCP server fences them in

@@ -63,6 +63,12 @@ export function checkTeam(root: string, t: TeamSpec): CheckItem[] {
     const cf = p.confirm ?? ["tui", "passkey", "1claw"];
     if (!cf.includes("tui")) out.push({ level: "info", text: `answers and human approvals need a ${cf.join(" or ")} confirmation, checked by every machine${cf.includes("passkey") ? ": run /passkey add in whisper up on each machine with a person" : ""}` });
     else if (human || t.tasks.length) out.push({ level: "info", text: "the TUI answers and approves without proof; an assistant or script on the operator endpoint must still confirm with a passkey or 1Claw", fix: "confirm: [passkey] makes every machine check a passkey signature, TUI included" });
+    if (cf.includes("1claw") && !p.oneclaw?.approvers?.length)
+      out.push({
+        level: cf.includes("tui") ? "info" : "warn",
+        text: cf.includes("tui") ? "1Claw approvals count only like a TUI answer: no 1Claw approvers are listed" : "1Claw confirmations will be refused: no 1Claw approvers are listed",
+        fix: "oneclaw: { approvers: [<your 1Claw user id>] } (whisper up prints it after your first 1Claw approval)",
+      });
   }
   for (const [n, a] of Object.entries(t.a2a ?? {})) {
     if (a.command) out.push({ level: "info", text: `a2a.${n} runs \`${a.command}\` on ${a.machine} once the person there allows it (/a2a allow ${n})` });

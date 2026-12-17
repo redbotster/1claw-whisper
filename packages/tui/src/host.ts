@@ -890,7 +890,7 @@ export class TeamHost extends Emitter<HostEvents> {
       this.openBrowser(r.url);
       this.log(`confirm with your passkey: ${view.title} → ${r.url}`, "warn");
     } else {
-      const r = this.oneclaw!.request({ action, view, repo: this.o.slug });
+      const r = this.oneclaw!.request({ action, view, repo: this.o.slug, trust: this.o.team.policy?.oneclaw, strict: !methods.includes("tui"), onWarn: (m) => this.log(`1Claw: ${m}`, "warn") });
       pending = { id: `1claw-${Date.now().toString(36)}`, title: view.title, via: "1claw", at: Date.now(), from };
       void r.id.then((id) => {
         pending.approvalId = id;

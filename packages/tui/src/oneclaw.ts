@@ -1,13 +1,15 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { statementOf, type HumanAction, type OneClawProof } from "@1claw/whisper-sdk";
+import { challengeOf, oneClawActionOf, readReceipt, statementOf, verifyOneClawReceipt, type HumanAction, type OneClawProof, type OneClawTrust } from "@1claw/whisper-sdk";
 import type { ConfirmView } from "./confirm.js";
 
 /**
  * Human-in-the-loop approvals through 1Claw (https://1claw.co/docs/treasury/approvals). whisper up acts
  * as a 1Claw agent the person registered: it asks for an approval, the person decides in the 1Claw
- * dashboard or mobile app (Face ID for tier 2), and whisper up polls for the decision.
+ * dashboard or mobile app (stepped up with a passkey, TOTP or password at tier 2), and whisper up waits
+ * for the decision (GET /v1/approvals/:id/status?wait=30). The request carries the action's challenge;
+ * 1Claw signs it into a receipt that every machine on the team checks (see verifyOneClawReceipt).
  *
  * Credentials: ONECLAW_AGENT_API_KEY (and optionally ONECLAW_AGENT_ID, ONECLAW_API_URL), or
  * ~/.whisper/1claw.json {"apiKey", "agentId"?, "baseUrl"?}. They are never passed to coding agents.
@@ -67,16 +69,17 @@ export class OneClaw {
   }
 
   /** Asks the person in 1Claw. Resolves with the proof when they approve; rejects when they deny, cancel or it expires. */
-  request(o: { action: HumanAction; view: ConfirmView; repo: string; reason?: string; timeoutMs?: number }): { id: Promise<string>; done: Promise<OneClawProof>; cancel: () => Promise<void> } {
+  request(o: { action: HumanAction; view: ConfirmView; repo: string; reason?: string; timeoutMs?: number; trust?: OneClawTrust; strict?: boolean; onWarn?: (msg: string) => void }): { id: Promise<string>; done: Promise<OneClawProof>; cancel: () => Promise<void> } {
     const statement = statementOf(o.action);
     let cancelled = false;
     const id = (async () => {
       const r = await this.call("POST", "/v1/approvals/request", {
-        action: o.action.kind === "decide" ? "whisper.decide" : o.action.kind === "stage" ? "whisper.approve" : "whisper.passkey_add",
+        action: oneClawActionOf(o.action),
         target_type: o.action.kind === "stage" ? "pull_request" : "decision",
         target_id: o.action.kind === "stage" ? `${o.repo}#${o.action.number}` : o.action.kind === "decide" ? o.action.decisionId : o.action.credentialId,
         summary: { title: o.view.title, body: o.view.lines.join("\n"), fields: (o.view.fields ?? []).map(([label, value]) => ({ label, value })) },
         payload: { repo: o.repo, whisper_statement: statement, statement_sha256: createHash("sha256").update(statement).digest("hex"), ...o.action },
+        challenge: challengeOf(o.action),
         reason: o.reason ?? "A Whisper agent team needs a person's decision",
         declared_risk_tier: 2,
       });
@@ -87,20 +90,44 @@ export class OneClaw {
     const done = (async (): Promise<OneClawProof> => {
       const approvalId = await id;
       const end = Date.now() + (o.timeoutMs ?? 24 * 3600_000);
+      const path = `/v1/approvals/${encodeURIComponent(approvalId)}`;
+      let legacy = false; // a 1Claw without /status: poll the approval itself
       while (!cancelled && Date.now() < end) {
-        const raw = await this.call("GET", `/v1/approvals/${encodeURIComponent(approvalId)}`).catch(() => undefined);
+        const started = Date.now();
+        let raw: Record<string, unknown> | undefined;
+        try {
+          raw = await this.call("GET", legacy ? path : `${path}/status?wait=30`);
+        } catch (e) {
+          if (!legacy && /\(404\)/.test((e as Error).message)) legacy = true;
+        }
+        if (cancelled) break;
         const a = (raw?.approval as Record<string, unknown> | undefined) ?? raw;
         const status = String(a?.status ?? a?.decision ?? "pending").toLowerCase();
         if (status === "approved") {
+          const receipt = typeof a?.receipt === "string" ? a.receipt : undefined;
+          if (receipt) {
+            // Check it here too, so a receipt the team would refuse says why now, not only on the board.
+            // strict (the policy doesn't accept the TUI): the board would ignore it, so fail.
+            const v = verifyOneClawReceipt(receipt, { approvalId, action: o.action, trust: o.trust });
+            if (!v.ok && o.strict) throw new Error(v.reason);
+            if (!v.ok) o.onWarn?.(`${v.reason}: other machines count it like a TUI answer`);
+          } else if (o.strict) throw new Error("1Claw sent no signed receipt, and the team's policy needs one");
+          else o.onWarn?.("1Claw sent no signed receipt: other machines count it like a TUI answer");
+          const r = receipt ? readReceipt(receipt) : undefined;
+          const decidedAt = r?.decided_at ?? a?.decided_at;
+          const decidedBy = r?.decided_by ?? a?.decided_by;
+          const riskTier = r?.risk_tier ?? a?.risk_tier;
           return {
             kind: "1claw", approvalId,
-            ...(typeof a?.decided_at === "string" ? { decidedAt: a.decided_at } : {}),
-            ...(typeof a?.decided_by === "string" ? { decidedBy: a.decided_by } : {}),
-            ...(Number.isInteger(a?.risk_tier) ? { riskTier: a!.risk_tier as number } : {}),
+            ...(typeof decidedAt === "string" ? { decidedAt } : {}),
+            ...(typeof decidedBy === "string" ? { decidedBy } : {}),
+            ...(Number.isInteger(riskTier) ? { riskTier: riskTier as number } : {}),
+            ...(receipt ? { receipt } : {}),
           };
         }
         if (["rejected", "denied", "cancelled", "canceled", "expired"].includes(status)) throw new Error(`${status} in 1Claw`);
-        await new Promise((r) => setTimeout(r, this.o.pollMs ?? 3000));
+        // Long polls come back when something changes; a quick answer (legacy, an error, wait ignored) waits a bit.
+        if (Date.now() - started < 1000) await new Promise((r) => setTimeout(r, this.o.pollMs ?? 3000));
       }
       throw new Error(cancelled ? "cancelled" : "not decided in 1Claw in time");
     })();

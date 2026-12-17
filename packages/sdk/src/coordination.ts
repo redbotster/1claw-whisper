@@ -608,7 +608,7 @@ export function foldBoard(group: GroupInfo, history: StoredMessage[], now = Date
         let via: ConfirmMethod | undefined;
         const head = typeof b.head === "string" ? b.head.slice(0, 64) : undefined;
         if (b.stage === "human") {
-          const c = checkHumanProof({ confirm: confirmMethods(board.project?.policy), keys: board.operatorKeys[m.from] ?? [], action: { kind: "stage", group: group.id, number: b.number, ok: b.ok, head }, proof: readProof(b.proof) });
+          const c = checkHumanProof({ confirm: confirmMethods(board.project?.policy), keys: board.operatorKeys[m.from] ?? [], action: { kind: "stage", group: group.id, number: b.number, ok: b.ok, head }, proof: readProof(b.proof), oneclaw: board.project?.policy?.oneclaw });
           if (!c.ok) {
             reject(s, `#${b.number} human stage ignored: ${c.reason}`);
             break;
@@ -689,7 +689,7 @@ export function foldBoard(group: GroupInfo, history: StoredMessage[], now = Date
         const answer = b.answer.slice(0, 2000);
         let answeredVia: ConfirmMethod | undefined;
         if (hasOperators) {
-          const c = checkHumanProof({ confirm: confirmMethods(board.project?.policy), keys: board.operatorKeys[m.from] ?? [], action: { kind: "decide", group: group.id, decisionId: b.decisionId, answer }, proof: readProof(b.proof) });
+          const c = checkHumanProof({ confirm: confirmMethods(board.project?.policy), keys: board.operatorKeys[m.from] ?? [], action: { kind: "decide", group: group.id, decisionId: b.decisionId, answer }, proof: readProof(b.proof), oneclaw: board.project?.policy?.oneclaw });
           if (!c.ok) {
             reject(s, `answer to ${b.decisionId} ignored: ${c.reason}`);
             break;
