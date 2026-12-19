@@ -106,6 +106,55 @@ describe("whisp up (TeamHost)", () => {
     expect(roster.map((r) => `${r.name}@${r.machine}${r.local ? "*" : ""}`)).toEqual(["lead@laptop*", "backend@laptop*", "frontend@desktop", "qa@desktop"]);
   }, 30_000);
 
+  it("a computer that first ran as another machine gets its own operator; a paired one introduces it later", async () => {
+    const bus = new MemoryBus();
+    const { root, clone } = repo();
+    const transport = () => new MemoryTransport(bus);
+    const team = parseTeam("lead: lib\nagents:\n  lib: { machine: laptop }\n  cli: { machine: desktop }\ntasks: []\n");
+    const mk = (dir: string, machine: string, home: string, joinCode?: string) =>
+      new TeamHost({ repoDir: join(root, dir), slug: "acme/slots", team, machine, env: { WHISPER_HOME: join(root, home) }, transport, agentCommand: fakeAgent, worktrees: false, joinCode });
+    clone("l");
+    clone("d");
+    // The desktop computer runs as the laptop by mistake first: its operator is named op-laptop.
+    const mistake = mk("d", "laptop", "home-d");
+    await mistake.start();
+    await mistake.stop();
+
+    const laptop = mk("l", "laptop", "home-l");
+    hosts.push(laptop);
+    const codes: string[] = [];
+    laptop.on("invite", (i) => codes.push(i.code));
+    await laptop.start();
+    const desktop = mk("d", "desktop", "home-d", codes[0]);
+    hosts.push(desktop);
+    const logs: string[] = [];
+    desktop.on("log", (t) => logs.push(t));
+    await desktop.start();
+    expect(desktop.operator!.identity.name).toBe("op-desktop");
+    expect(logs.join("\n")).toMatch(/operator was op-laptop .* the person here is op-desktop now/);
+    expect(logs.join("\n")).toMatch(/identities from when it ran as another machine: (lib, operator|operator, lib)\. .*rm -rf /);
+    const members = async () => Object.values((await laptop.board())?.project?.team ?? {}).map((m) => m.name).sort();
+    await until(async () => (await members()).join() === "cli,lib,op-desktop,op-laptop");
+    // Nobody on the laptop knows the desktop's old operator.
+    const lead = laptop.agents.get("lib")!.agent;
+    expect((await lead.contacts()).filter((c) => c.alias === "op-laptop").map((c) => c.card.id)).toEqual([laptop.operator!.id]);
+
+    // A desktop that paired before its operator was known: the laptop forgets op-desktop, which leaves the board.
+    const opDesktop = desktop.operator!.id;
+    const g = (await laptop.projectGroup(lead))!;
+    await lead.removeMembers(g.id, [opDesktop]);
+    for (const a of [lead, laptop.operator!]) await a.removeContact(opDesktop);
+    await desktop.stop();
+    hosts.splice(hosts.indexOf(desktop), 1);
+    // Restarted, with no new pairing, the desktop hands its operator over and the lead adds it back.
+    const again = mk("d", "desktop", "home-d");
+    hosts.push(again);
+    await again.start();
+    expect(again.operator!.id).toBe(opDesktop);
+    await until(async () => (await lead.getContact(opDesktop))?.trust === "verified");
+    await until(async () => (await lead.groups()).find((x) => x.id === g.id)?.members.some((m) => m.id === opDesktop) ?? false);
+  }, 40_000);
+
   it("keeps identities and contacts across restarts, and needs no second pairing", async () => {
     const bus = new MemoryBus();
     const { root, clone } = repo();

@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { createWriteStream, type WriteStream } from "node:fs";
 import { homedir, hostname } from "node:os";
@@ -159,6 +159,11 @@ export class TeamHost extends Emitter<HostEvents> {
   readonly local: string[];
   private hub?: TransportHub;
   private slotGuard?: SlotGuard;
+  private operatorProfile?: string;
+  /** This computer's operator from a machine it used to run as (see start). */
+  private staleOperator?: { id: string; name: string };
+  /** Remote contacts this run has sent our operator's and services' cards to. */
+  private readonly announced = new Set<string>();
   private slotView?: Transport;
   private stopping = false;
   private ensuring?: Promise<void>;
@@ -217,6 +222,10 @@ export class TeamHost extends Emitter<HostEvents> {
   /** A local identity's profile directory. */
   profilePath(name: string) {
     return join(this.home, this.profileOf(name));
+  }
+  /** The operator's profile folder: <key>.operator, or <key>.op-<machine> on a computer that changed machines. */
+  get operatorPath(): string {
+    return join(this.home, this.operatorProfile ?? this.profileOf("operator"));
   }
   profileOf(name: string) {
     return `${this.key.replace(/[^A-Za-z0-9._-]/g, "_")}.${name}`;
@@ -424,17 +433,25 @@ export class TeamHost extends Emitter<HostEvents> {
   }
 
   /** Tell the other machines' identities about this machine's services. */
-  private async announceServices() {
-    if (!this.services.size) return;
-    const cards = [...this.services.values()].map((s) => encodeCard(s.agent.card));
+  /**
+   * Hands this machine's operator and A2A services' cards to the remote teammates: on start, after
+   * pairing, and when services change (again). A computer that paired before its operator existed
+   * (or under another name) gets the person here onto the board this way, without pairing again.
+   * `to`: just that contact, once per run (answering cards it sent).
+   */
+  private async announceCards(o: { to?: string; again?: boolean } = {}) {
+    const cards = [...(this.operator ? [encodeCard(this.operator.card)] : []), ...[...this.services.values()].map((s) => encodeCard(s.agent.card))];
+    if (!cards.length) return;
     for (const c of await this.primary.agent.contacts()) {
       const n = c.alias ?? "";
       if (c.trust !== "verified" || this.local.includes(n) || !this.isTeamName(n) || this.services.has(n)) continue;
-      if (this.o.team.a2a?.[n]) continue;
+      if (this.o.team.a2a?.[n] || n === operatorName(this.o.machine)) continue;
+      if (o.to ? c.card.id !== o.to || this.announced.has(c.card.id) : !o.again && this.announced.has(c.card.id)) continue;
+      this.announced.add(c.card.id);
       await this.primary.agent.send(c.card.id, TEAM_CARDS, { cards }).catch(() => undefined);
     }
   }
-  /** Service cards from a verified teammate's machine: trusted for every identity here. */
+  /** Cards from a verified teammate's machine: its A2A services, and the person at it (op-<machine>). */
   private async onTeamCards(a: WhisperAgent, s: StoredMessage) {
     if (s.message.type !== TEAM_CARDS || s.direction !== "in") return;
     void a.markRead([s.message.id]).catch(() => undefined);
@@ -442,6 +459,7 @@ export class TeamHost extends Emitter<HostEvents> {
     const machine = from && from.trust === "verified" ? this.o.team.agents[from.alias ?? ""]?.machine : undefined;
     if (!machine || machine === this.o.machine) return;
     const cards = (s.message.body as { cards?: unknown })?.cards;
+    let newOperator: string | undefined;
     for (const raw of Array.isArray(cards) ? cards.slice(0, 20) : []) {
       let card: ContactCard;
       try {
@@ -449,11 +467,24 @@ export class TeamHost extends Emitter<HostEvents> {
       } catch {
         continue;
       }
-      if (this.o.team.a2a?.[card.name]?.machine !== machine) continue;
+      const service = this.o.team.a2a?.[card.name]?.machine === machine;
+      const operator = card.name === operatorName(machine);
+      if (!service && !operator) continue;
       // Also when it's already a contact but unverified (it wrote to us before these cards arrived).
-      for (const id of this.identities) if ((await id.getContact(card.id))?.trust !== "verified") await this.trust(id, card);
+      for (const id of this.identities) {
+        if (card.id === id.id || (await id.getContact(card.id))?.trust === "verified") continue;
+        await this.trust(id, card);
+        if (operator && (await id.getContact(card.id))?.trust === "verified") newOperator = card.name;
+      }
     }
+    // Answer with ours (once), so a computer that restarted after us learns them too.
+    await this.announceCards({ to: s.message.from });
+    if (!newOperator) return;
+    this.log(`${newOperator} (the person at ${machine}) is known now`, "good");
+    await this.ensureProject();
+    this.changed();
   }
+
 
   async start(): Promise<void> {
     const env = { ...process.env, ...this.o.env };
@@ -481,11 +512,25 @@ export class TeamHost extends Emitter<HostEvents> {
     if (this.o.worktrees !== false) await this.prepareGit();
     const logger = (name: string) => ({ debug: () => {}, warn: (m: string) => (/^(logos|waku): (history|backfill)|WHISPER_PASSPHRASE/.test(m) ? undefined : this.log(`${name}: ${m}`, "warn")) });
     const opName = operatorName(this.o.machine);
-    this.operator = await agentFromEnv({
-      env: { ...env, WHISPER_HOME: home, WHISPER_PROFILE: this.profileOf("operator"), WHISPER_NAME: opName, WHISPER_FRAMEWORK: "human", WHISPER_TRANSPORTS: "hub" },
-      transports: { hub: () => this.hub!.view() },
-      logger: logger(opName),
-    });
+    const loadOperator = (profile: string) =>
+      agentFromEnv({
+        env: { ...env, WHISPER_HOME: home, WHISPER_PROFILE: profile, WHISPER_NAME: opName, WHISPER_FRAMEWORK: "human", WHISPER_TRANSPORTS: "hub" },
+        transports: { hub: () => this.hub!.view() },
+        logger: logger(opName),
+      });
+    // The person at this computer is op-<machine>. An identity is named on its first run, so a computer
+    // that first ran as another machine has an operator with that machine's name: leave it, use a new one.
+    const own = this.profileOf(opName);
+    this.operatorProfile = existsSync(join(home, own)) ? own : this.profileOf("operator");
+    this.operator = await loadOperator(this.operatorProfile);
+    if (this.operator.identity.name !== opName) {
+      const old = this.operator;
+      this.staleOperator = { id: old.id, name: old.identity.name };
+      await old.stop();
+      this.operatorProfile = own;
+      this.operator = await loadOperator(own);
+      this.log(`this computer's operator was ${old.identity.name} (from when it ran as that machine); the person here is ${opName} now`, "warn");
+    }
 
     for (const name of this.local) {
       const profile = this.profileOf(name);
@@ -507,11 +552,11 @@ export class TeamHost extends Emitter<HostEvents> {
       if (this.o.worktrees !== false) await this.ensureWorktree(h);
       if (this.policyHash) await agent.setPresence({ policy: this.policyHash });
     }
-    this.localKeys = await readFile(join(this.profilePath("operator"), "passkeys.json"), "utf8").then((t) => JSON.parse(t) as PasskeyKey[]).catch(() => []);
+    this.localKeys = await readFile(join(this.operatorPath, "passkeys.json"), "utf8").then((t) => JSON.parse(t) as PasskeyKey[]).catch(() => []);
     const oc = this.o.oneClaw ?? (await oneClawConfig(env, home).then((c) => (c ? new OneClaw(c) : undefined)));
     this.oneclaw = oc;
     await this.confirmServer.start();
-    this.operatorMcp = await serveStableMcp(this.operator, this.profilePath("operator"), undefined, {
+    this.operatorMcp = await serveStableMcp(this.operator, this.operatorPath, undefined, {
       human: {
         decide: async (_project, ref, answer) => (await this.humanDecide(ref, answer, "remote")).text,
         approve: async (_project, n, ok, note) => (await this.humanApprove(n, ok, note, "remote")).text,
@@ -532,6 +577,8 @@ export class TeamHost extends Emitter<HostEvents> {
       if (c.trust !== "verified" || !this.isTeamName(c.alias ?? "") || this.local.includes(c.alias ?? "")) continue;
       for (const a of this.identities) if (a !== this.primary.agent && !(await a.getContact(c.card.id))?.alias) await this.trust(a, c.card);
     }
+    await this.forgetStaleOperator();
+    await this.warnLeftovers();
     this.log(`${this.local.join(", ")} ready on ${this.o.machine} (one shared ${inner.name} connection)`, "good");
 
     await slotCheck;
@@ -541,7 +588,7 @@ export class TeamHost extends Emitter<HostEvents> {
     await this.pair();
     await this.ensureProject();
     await this.afterBoard().catch(() => undefined); // see the board as it stands once its tasks are there
-    await this.announceServices();
+    await this.announceCards();
     for (const h of this.agents.values()) await this.maybeStart(h);
     this.watchUpstream();
     this.changed();
@@ -630,7 +677,7 @@ export class TeamHost extends Emitter<HostEvents> {
       }
       out.push(`A2A service ${n} ${fresh ? "started" : "updated"}`);
     }
-    if (Object.keys(now).some((n) => now[n] !== was[n])) await this.announceServices();
+    if (Object.keys(now).some((n) => now[n] !== was[n])) await this.announceCards({ again: true });
     for (const k of ["spec", "conventions", "finish"] as const) if (prev[k] !== next[k]) out.push(`${k} changed: agents started from now on get it`);
     if (JSON.stringify(prev.a2a ?? {}) !== JSON.stringify(next.a2a ?? {}) && !out.some((l) => l.startsWith("A2A"))) out.push("A2A services on other machines changed");
     await this.ensureProject();
@@ -1034,7 +1081,7 @@ export class TeamHost extends Emitter<HostEvents> {
         },
       });
       this.localKeys = [...this.localKeys.filter((k) => k.credentialId !== key.credentialId), key];
-      await writeJsonAtomic(join(this.profilePath("operator"), "passkeys.json"), this.localKeys);
+      await writeJsonAtomic(join(this.operatorPath, "passkeys.json"), this.localKeys);
       this.log(`passkey ${key.credentialId.slice(0, 12)} registered: confirmations from ${operatorName(this.o.machine)} are checked against it on every machine`, "good");
       this.boardChanged();
       return key;
@@ -1111,6 +1158,10 @@ export class TeamHost extends Emitter<HostEvents> {
 
   private async trust(a: WhisperAgent, card: ContactCard) {
     if (card.id === a.id) return;
+    if (card.name === a.identity.name) {
+      this.log(`${a.identity.name}: refusing a card that also calls itself "${card.name}" (${card.id.slice(0, 12)}…)`, "bad");
+      return;
+    }
     const existing = (await a.contacts()).find((c) => c.alias === card.name && c.card.id !== card.id);
     if (existing) {
       this.log(`${a.identity.name}: refusing "${card.name}" (${card.id.slice(0, 12)}…): that name already belongs to ${existing.card.id.slice(0, 12)}…`, "bad");
@@ -1132,7 +1183,7 @@ export class TeamHost extends Emitter<HostEvents> {
     for (const a of this.identities) for (const c of remote) await this.trust(a, c);
     this.log(`${how}: ${remote.map((c) => c.name).join(", ") || "no team members"}${ignored.length ? ` (ignored: ${ignored.map((c) => c.name).join(", ")})` : ""}`, "good");
     await this.ensureProject();
-    await this.announceServices();
+    await this.announceCards({ again: true });
     this.changed();
   }
 
@@ -1488,6 +1539,44 @@ export class TeamHost extends Emitter<HostEvents> {
         ),
     });
     await this.slotGuard.begin();
+  }
+
+  /**
+   * After a machine change: this computer's old operator is still a contact of the agents here, under
+   * another machine's operator name, which also kept the real one out. Forget it, and any contact
+   * that has the name of the identity holding it.
+   */
+  private async forgetStaleOperator() {
+    for (const a of this.identities) {
+      for (const c of await a.contacts()) {
+        const stale = c.card.id === this.staleOperator?.id;
+        const ownName = c.card.id !== a.id && (c.alias ?? c.card.name) === a.identity.name;
+        if (!stale && !ownName) continue;
+        await a.removeContact(c.card.id).catch(() => undefined);
+        if (stale) this.log(`${a.identity.name}: forgot ${c.alias ?? c.card.name} (${c.card.id.slice(0, 12)}…), this computer's operator from before`, "warn");
+      }
+    }
+  }
+
+  /** Identities on this computer for agents team.yml runs on another machine: left from a machine change. */
+  private async warnLeftovers() {
+    const prefix = `${this.profileOf("")}`;
+    const dirs = await readdir(this.home).catch(() => [] as string[]);
+    const leftovers: string[] = [];
+    for (const d of dirs) {
+      if (!d.startsWith(prefix)) continue;
+      const name = d.slice(prefix.length);
+      const agent = this.o.team.agents[name];
+      const service = this.o.team.a2a?.[name];
+      const operator = name === "operator" ? this.operatorProfile !== d : name.startsWith("op-") && name !== operatorName(this.o.machine);
+      if ((agent && agent.machine !== this.o.machine) || (service && service.machine !== this.o.machine) || operator) leftovers.push(d);
+    }
+    if (!leftovers.length) return;
+    this.log(
+      `this computer also has identities from when it ran as another machine: ${leftovers.map((d) => d.slice(prefix.length)).join(", ")}. ` +
+        `If that machine is another computer now, they're unused here; to remove them (they hold keys): rm -rf ${leftovers.map((d) => join(this.home, d)).join(" ")}`,
+      "warn",
+    );
   }
 
   /** Refuses to go on when another computer is running this slot, unless --force. */

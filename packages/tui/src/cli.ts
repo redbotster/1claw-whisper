@@ -12,7 +12,7 @@ import { homedir, hostname } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { agentsOn, boardKey, machinesOf, parseTeam, type TeamSpec } from "@1claw/whisper-sdk";
+import { agentsOn, boardKey, machinesOf, operatorName, parseTeam, type TeamSpec } from "@1claw/whisper-sdk";
 
 const run = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
@@ -270,14 +270,14 @@ async function up() {
   const a2a =
     process.env.WHISPER_A2A === "0" || !host.operator
       ? undefined
-      : await serveA2A(host.operator, host.profilePath("operator"), { exposeAllowed: false, port: process.env.WHISPER_A2A_PORT ? Number(process.env.WHISPER_A2A_PORT) : undefined }).catch((e) => {
+      : await serveA2A(host.operator, host.operatorPath, { exposeAllowed: false, port: process.env.WHISPER_A2A_PORT ? Number(process.env.WHISPER_A2A_PORT) : undefined }).catch((e) => {
           say(`A2A endpoint not started: ${(e as Error).message}`);
           return undefined;
         });
   const outcome = await runTui(host.primary.agent, {
     host,
     a2a,
-    historyFile: join(host.profilePath("operator"), "tui-history"),
+    historyFile: join(host.operatorPath, "tui-history"),
     upgrade: process.env.WHISPER_UPGRADE_CHECK === "0" ? undefined : { ...(await upgradePath(whisperDir, resolve(here, ".."))), canRestart: supervised },
   });
   await a2a?.close();
@@ -475,8 +475,16 @@ async function operatorTool(name: string, args: (slug: string) => Record<string,
   if (!slug) die("which repo?", "run it inside the repo whisp up runs for, or pass --repo owner/name");
   const home = process.env.WHISPER_HOME ?? join(homedir(), ".whisper");
   const key = boardKey(slug!, repo?.root ? await boardIn(repo.root) : undefined);
-  const endpointFile = join(home, `${key.replace(/[^A-Za-z0-9._-]/g, "_")}.operator`, "mcp-endpoint.json");
-  const ep = await readFile(endpointFile, "utf8").then((t) => JSON.parse(t) as { port: number; token: string }).catch(() => undefined);
+  // The operator's folder: <key>.op-<machine> on a computer that changed machines, else <key>.operator.
+  const { rememberedMachine } = await import("./host.js");
+  const machine = typeof flags.machine === "string" ? flags.machine : await rememberedMachine(home, slug!);
+  const prefix = key.replace(/[^A-Za-z0-9._-]/g, "_");
+  const dirs = [...(machine ? [`${prefix}.${operatorName(machine)}`] : []), `${prefix}.operator`];
+  let ep: { port: number; token: string } | undefined;
+  for (const d of dirs) {
+    ep = await readFile(join(home, d, "mcp-endpoint.json"), "utf8").then((t) => JSON.parse(t) as { port: number; token: string }).catch(() => undefined);
+    if (ep) break;
+  }
   if (!ep) die(`whisp up hasn't run for ${slug} on this machine`, "start it: whisp up");
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");

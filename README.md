@@ -257,6 +257,11 @@ which computer by hostname. To use a second computer, give it its own machine in
 starts anyway, and the computer already running is told. Anyone who can read the repo can work out
 that topic, so this guards against mistakes, not attacks.
 
+A computer that ran as one machine and then another keeps the first one's identities. `whisp up`
+gives the person there the right operator (`op-<machine>`) anyway, forgets the old one, and lists the
+leftover identities with the command to remove them. Each `whisp up` also hands its operator's card to
+the paired machines, so an operator that wasn't there at pairing joins the board without pairing again.
+
 **Follow a run from anywhere.** `whisp watch`, in the repo on a machine running `whisp up`, follows
 that machine's log and the board's activity from every machine: claims, PRs, reviews, decisions,
 merges. When every task is done, `whisp up` writes a summary to `.whisper/logs/summary-*.md`: what
